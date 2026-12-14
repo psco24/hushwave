@@ -1,4 +1,4 @@
-"""Draws the RokuListen app icon and writes assets/icon.ico (+ PNG previews).
+"""Draws the app icon and writes assets/icon.ico, icon.icns (+ PNG previews).
 
 Every size is drawn on its own (8x supersampled, then downscaled) so the small
 sizes use heavier shapes instead of a blurry shrink of the large artwork.
@@ -185,7 +185,19 @@ def write_ico(concept: str, out_dir: Path) -> Path:
     big.save(ico, format="ICO", sizes=[(s, s) for s in ICO_SIZES],
              append_images=imgs[:-1], bitmap_format="bmp")
     render(concept, 512).save(out_dir / "icon.png")
+    write_icns(concept, out_dir)
     return ico
+
+
+def write_icns(concept: str, out_dir: Path) -> Path:
+    """macOS icon. Mac icons sit inside Apple's grid (an 824 px tile on a 1024 px
+    canvas), unlike the edge-to-edge Windows tile, so they match the Dock."""
+    canvas = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+    tile = render(concept, 824)
+    canvas.paste(tile, (100, 100), tile)
+    icns = out_dir / "icon.icns"
+    canvas.save(icns, format="ICNS")
+    return icns
 
 
 def sheet(path: Path):

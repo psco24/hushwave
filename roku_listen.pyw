@@ -1,7 +1,7 @@
-"""Roku Private Listening for Windows - small desktop app.
+"""Private listening for Roku TVs - small desktop app for Windows and macOS.
 
-Listen to your Roku's audio on this PC (headphones, Bluetooth, speakers),
-plus a basic remote. Settings are kept in %APPDATA%\\RokuListen\\config.json.
+Listen to your Roku's audio on this computer (headphones, Bluetooth, speakers),
+plus a basic remote. Settings live in the per-user settings folder: see settings_dir().
 """
 
 from __future__ import annotations
@@ -16,9 +16,42 @@ from pathlib import Path
 from tkinter import ttk, simpledialog, messagebox
 
 import roku_core as rc
+from appinfo import APP_ID, APP_NAME, OLD_APP_IDS, VERSION
 
-APP_NAME = "Roku Listen"
-CONFIG_PATH = Path(os.environ.get("APPDATA", Path.home())) / "RokuListen" / "config.json"
+IS_MAC = sys.platform == "darwin"
+IS_WIN = sys.platform == "win32"
+
+
+def settings_dir(app_id: str = APP_ID) -> Path:
+    if IS_WIN:
+        return Path(os.environ.get("APPDATA", Path.home())) / app_id
+    if IS_MAC:
+        return Path.home() / "Library" / "Application Support" / app_id
+    return Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / app_id
+
+
+CONFIG_PATH = settings_dir() / "config.json"
+
+
+def _carry_over_old_settings() -> None:
+    """First run under a new name: copy settings saved under an older name."""
+    if CONFIG_PATH.exists():
+        return
+    for old in OLD_APP_IDS:
+        old_cfg = settings_dir(old) / "config.json"
+        if old_cfg.exists():
+            try:
+                CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                CONFIG_PATH.write_bytes(old_cfg.read_bytes())
+            except OSError:
+                pass
+            return
+
+
+# Fonts: Segoe UI on Windows; the system font on a Mac (Tk sizes run smaller there).
+FONT = "Segoe UI" if IS_WIN else ("Helvetica Neue" if IS_MAC else "TkDefaultFont")
+SYMBOL_FONT = "Segoe UI Symbol" if IS_WIN else FONT
+SIZE = 2 if IS_MAC else 0
 
 # Lip sync range and steps, in milliseconds (negative = audio earlier)
 SYNC_MIN, SYNC_MAX = -1000, 1000
@@ -80,6 +113,15 @@ class App:
     def _set_icon(self):
         # Bundled by PyInstaller under _MEIPASS; next to this file when run from source.
         base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        if IS_MAC:
+            return  # the .app bundle's icon is used for the Dock and window
+        if not IS_WIN:
+            try:
+                self._icon_img = tk.PhotoImage(file=str(base / "assets" / "icon.png"))
+                self.root.iconphoto(True, self._icon_img)
+            except Exception:
+                pass
+            return
         ico = base / "assets" / "icon.ico"
         try:
             self.root.iconbitmap(default=str(ico))  # also applies to dialogs
@@ -112,17 +154,18 @@ class App:
         s.theme_use("clam")
         s.configure(".", background=BG, foreground=FG, fieldbackground=PANEL,
                     bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL,
-                    troughcolor=PANEL, font=("Segoe UI", 10))
+                    troughcolor=PANEL, font=(FONT, 10 + SIZE))
         s.configure("TLabel", background=BG, foreground=FG)
-        s.configure("Muted.TLabel", foreground=MUTED, font=("Segoe UI", 9))
-        s.configure("Status.TLabel", font=("Segoe UI", 10, "bold"))
+        s.configure("Muted.TLabel", foreground=MUTED, font=(FONT, 9 + SIZE))
+        s.configure("Small.TLabel", foreground="#5c5c70", font=(FONT, 8 + SIZE))
+        s.configure("Status.TLabel", font=(FONT, 10 + SIZE, "bold"))
         s.configure("TFrame", background=BG)
         s.configure("Panel.TFrame", background=PANEL)
         s.configure("TButton", background=PANEL, foreground=FG, padding=6, borderwidth=0)
         s.map("TButton", background=[("active", "#2d2d3a"), ("pressed", "#383848")])
-        s.configure("Remote.TButton", font=("Segoe UI Symbol", 12), padding=(10, 8))
+        s.configure("Remote.TButton", font=(SYMBOL_FONT, 12 + SIZE), padding=(10, 8))
         s.configure("Big.TButton", background=ACCENT, foreground="white",
-                    font=("Segoe UI", 12, "bold"), padding=(10, 12))
+                    font=(FONT, 12 + SIZE, "bold"), padding=(10, 12))
         s.map("Big.TButton", background=[("active", ACCENT_HI), ("disabled", "#3a3a48")])
         s.configure("TCombobox", arrowcolor=FG, foreground=FG, padding=4)
         s.map("TCombobox", fieldbackground=[("readonly", PANEL)],
@@ -245,9 +288,12 @@ class App:
         b(media, "⏯", "Play").pack(side="left", padx=3)
         b(media, "⏩", "Fwd").pack(side="left", padx=3)
 
-        ttk.Label(outer, text="Keys: arrows, Enter = OK, Backspace = Back, Space = Play/Pause\n"
+        back_key = "delete" if IS_MAC else "Backspace"
+        ttk.Label(outer, text=f"Keys: arrows, Enter = OK, {back_key} = Back, Space = Play/Pause\n"
                               "Lip sync: [ and ] = ±10 ms, Shift ±50 ms, double-click slider = 0",
                   style="Muted.TLabel", justify="center").pack(pady=(12, 0), **pad)
+        ttk.Label(outer, text=f"{APP_NAME} {VERSION} · Not affiliated with Roku, Inc.",
+                  style="Small.TLabel").pack(pady=(8, 0), **pad)
 
         self._on_volume(save=False)
         self._show_sync()
@@ -606,6 +652,7 @@ def main():
     try:
         import logging
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _carry_over_old_settings()
         logging.basicConfig(
             handlers=[logging.FileHandler(CONFIG_PATH.parent / "log.txt", mode="w", encoding="utf-8")],
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -626,7 +673,7 @@ def main():
     try:
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RokuListen")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
     except Exception:
         pass
     root = tk.Tk()

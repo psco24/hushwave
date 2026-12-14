@@ -1,4 +1,4 @@
-"""Core logic for Roku private listening on Windows.
+"""Core logic for Roku private listening on Windows and macOS.
 
 Protocol notes (from the open-source RPListening project):
   * ECP-2 WebSocket at ws://<roku>:8060/ecp-session, subprotocol "ecp-2".
@@ -21,6 +21,7 @@ import random
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 import urllib.parse
@@ -35,6 +36,13 @@ import sounddevice as sd
 import websocket
 
 log = logging.getLogger("rokulisten")
+
+if sys.platform == "darwin":
+    BLOCKED_HINT = ("No audio arriving - allow Local Network access in System Settings > "
+                    "Privacy & Security > Local Network, and check the macOS firewall.")
+else:
+    BLOCKED_HINT = ("No audio arriving - Windows Firewall may be blocking this app. "
+                    "Allow it for Private and Public networks.")
 
 ECP_PORT = 8060
 RTCP_PORT = 5150
@@ -81,7 +89,16 @@ def local_ipv4_addresses() -> list[str]:
             addrs.add(info[4][0])
     except OSError:
         pass
-    return [a for a in addrs if not a.startswith(("127.", "169.254."))]
+    # macOS often doesn't resolve its own host name to a LAN address, so also add
+    # the address used for the default route (connecting a UDP socket sends nothing).
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("192.0.2.1", 9))
+        addrs.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    return [a for a in addrs if not a.startswith(("127.", "169.254.", "0."))]
 
 
 def local_ip_for(remote_ip: str) -> str:
@@ -177,7 +194,7 @@ def keypress(ip: str, key: str) -> None:
 # --------------------------------------------------------------------------
 
 def output_devices() -> list[tuple[int, str]]:
-    """Output devices for the preferred host API (WASAPI if available)."""
+    """Output devices for the preferred host API (WASAPI on Windows, Core Audio on a Mac)."""
     apis = sd.query_hostapis()
     api_idx = next((i for i, a in enumerate(apis) if "WASAPI" in a["name"]), None)
     if api_idx is None:
@@ -194,7 +211,13 @@ def default_output_device() -> Optional[int]:
     for a in apis:
         if "WASAPI" in a["name"] and a["default_output_device"] >= 0:
             return a["default_output_device"]
-    return None
+    try:  # no WASAPI (macOS / Linux): the host's own default output
+        dev = sd.default.device[1]
+        if dev is not None and dev >= 0:
+            return int(dev)
+        return int(sd.query_hostapis(sd.default.hostapi)["default_output_device"])
+    except Exception:
+        return None
 
 
 class AudioSink:
@@ -480,8 +503,7 @@ class ListeningSession:
     def _check_audio_arrived(self) -> None:
         if not self._stop.is_set() and self.packets == 0:
             log.warning("No RTP packets received on port %s", self.port)
-            self.on_status("No audio arriving - Windows Firewall may be blocking "
-                           "RokuListen. Allow it for Private and Public networks.")
+            self.on_status(BLOCKED_HINT)
 
     def _on_ws_error(self, _ws, err) -> None:
         if not self._stop.is_set():

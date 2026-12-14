@@ -1,0 +1,5 @@
+# Needed to run the app from source
+websocket-client==1.9.2
+sounddevice==0.5.6
+numpy==2.2.6
+av==17.1.0

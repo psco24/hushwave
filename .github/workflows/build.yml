@@ -1,0 +1,81 @@
+# Builds the Windows .exe and the macOS .app (Apple Silicon + Intel) on GitHub's machines.
+#
+# * Every push / pull request: builds, and keeps the results as downloadable
+#   "artifacts" on the workflow run page for 14 days (for testing).
+# * Pushing a version tag such as v1.0.0: also publishes them on a GitHub Release.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: Windows
+          - os: macos-15            # Apple Silicon
+            label: macOS-AppleSilicon
+          - os: macos-15-intel      # Intel Macs
+            label: macOS-Intel
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Install build tools
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Check the audio engine imports and decodes
+        run: python -c "import roku_core as r; print(r.output_devices.__doc__); import av; av.CodecContext.create('opus', 'r')"
+
+      - name: Build
+        run: python build.py
+
+      - name: Collect the result
+        shell: bash
+        run: |
+          mkdir -p out
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp dist/*.exe out/
+          else
+            cp dist/*.zip out/
+          fi
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: out/*
+          retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          draft: true   # review the release on GitHub, then press Publish
+          generate_release_notes: true

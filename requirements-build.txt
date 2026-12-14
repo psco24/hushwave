@@ -1,0 +1,5 @@
+# Needed to build the .exe / .app (on top of requirements.txt)
+-r requirements.txt
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pillow==12.3.0
