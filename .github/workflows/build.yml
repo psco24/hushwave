@@ -23,7 +23,7 @@ jobs:
         include:
           - os: windows-latest
             label: Windows
-          - os: macos-15            # Apple Silicon
+          - os: macos-26            # Apple Silicon (macos-15 arm64 machines were often unavailable)
             label: macOS-AppleSilicon
           - os: macos-15-intel      # Intel Macs
             label: macOS-Intel
