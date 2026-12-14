@@ -64,7 +64,10 @@ jobs:
           retention-days: 14
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Goes ahead with whichever versions built: GitHub sometimes has no free Apple
+    # Silicon Macs and cancels that build. The release is a draft, so check which
+    # files are attached before publishing it.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:

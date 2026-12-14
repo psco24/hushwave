@@ -17,6 +17,8 @@ Get the latest version from the [Releases page](https://github.com/psco24/hushwa
 | Mac with Apple silicon (M1 and later) | `Hushwave-macOS-AppleSilicon.zip` |
 | Mac with an Intel processor | `Hushwave-macOS-Intel.zip` |
 
+**Apple Silicon Mac, but no Apple Silicon file in the release?** Download the Intel version instead. It runs on Apple Silicon Macs through Apple's Rosetta translation; the first time you open it, your Mac offers to install Rosetta if it isn't already there.
+
 ### First run on Windows
 
 1. Windows may say **"Windows protected your PC"**, because the app isn't signed by a paid certificate. Click **More info**, then **Run anyway**.
