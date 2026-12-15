@@ -23,35 +23,33 @@ jobs:
         include:
           - os: windows-latest
             label: Windows
+          # One Intel Mac builds both Mac versions, one after the other (see "Build").
           # GitHub's Apple Silicon Macs often never start a job (it is cancelled after 15
-          # minutes: github.com/actions/runner-images/issues/15291), so an Intel Mac
-          # builds the Apple Silicon version as well: see "Get Python for both kinds of
-          # Mac" below. Which kind of Intel Mac this repository gets changes too: on
-          # 2026-12-15 macos-15-intel was refused in the afternoon and macos-26-intel in
-          # the evening. If the Mac jobs are cancelled after 15 minutes without starting,
-          # switch both to the other kind.
+          # minutes: github.com/actions/runner-images/issues/15291), and on 2026-12-15 it
+          # gave this repository only the odd Intel Mac as well (macos-15-intel was refused
+          # in the afternoon, macos-26-intel in the evening), so one job that needs one
+          # machine has the best chance. If it is cancelled after 15 minutes without
+          # starting, re-run it later, or try the other kind of Intel Mac.
           - os: macos-15-intel
-            label: macOS-AppleSilicon
-            target_arch: arm64
-          - os: macos-15-intel      # Intel Macs
-            label: macOS-Intel
+            label: macOS
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
-        if: ${{ !matrix.target_arch }}
+        if: runner.os == 'Windows'
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: requirements-build.txt
 
-      # Building for the other kind of Mac needs Python, and every package with compiled
-      # code, to contain code for both processors ("universal2"); PyInstaller then keeps
-      # only the target_arch part. python.org's installer is universal2. numpy, av and
-      # cffi come as separate Intel and Apple Silicon downloads, which delocate combines.
+      # Building both kinds of Mac app on one Mac needs Python, and every package with
+      # compiled code, to contain code for both processors ("universal2"); PyInstaller
+      # then keeps only the part for the Mac being built. python.org's installer is
+      # universal2. numpy, av and cffi come as separate Intel and Apple Silicon
+      # downloads, which delocate combines.
       - name: Get Python for both kinds of Mac
-        if: ${{ matrix.target_arch }}
+        if: runner.os == 'macOS'
         shell: bash
         env:
           PYTHON_VERSION: "3.12.10"   # the last 3.12 release with a python.org Mac installer
@@ -64,7 +62,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Get packages for both kinds of Mac
-        if: ${{ matrix.target_arch }}
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           exec > >(tee -a "$RUNNER_TEMP/packages.log") 2>&1
@@ -100,11 +98,19 @@ jobs:
       - name: Check the audio engine imports and decodes, and the window library is there
         run: python -c "import roku_core as r; print(r.output_devices.__doc__); import av; av.CodecContext.create('opus', 'r'); import webview"
 
+      # On the Mac: the Intel version, then the Apple Silicon one, each in a work folder
+      # of its own. Each makes its own zip in dist/.
       - name: Build
         shell: bash
-        env:
-          MAC_TARGET_ARCH: ${{ matrix.target_arch }}
-        run: python build.py 2>&1 | tee "$RUNNER_TEMP/build.log"
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            for arch in x86_64 arm64; do
+              MAC_TARGET_ARCH=$arch BUILD_WORK_DIR="$RUNNER_TEMP/build-$arch" \
+                python build.py 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+            done
+          else
+            python build.py 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
 
       - name: Collect the result
         shell: bash
@@ -136,9 +142,9 @@ jobs:
           done
 
   release:
-    # Goes ahead with whichever versions built: GitHub sometimes has no free Apple
-    # Silicon Macs and cancels that build. The release is a draft, so check which
-    # files are attached before publishing it.
+    # Goes ahead with whichever versions built: GitHub sometimes gives no Mac machine
+    # and cancels that build. The release is a draft, so check which files are
+    # attached before publishing it.
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
