@@ -3,8 +3,9 @@
     python build.py            Windows: dist/<APP_ID>.exe
                                macOS:   dist/<APP_ID>.app and dist/<APP_ID>-macOS-<arch>.zip
 
-PyInstaller can't cross-compile: build the Mac app on a Mac (or let the GitHub
-workflow in .github/workflows/build.yml do it).
+The Mac app has to be built on a Mac. An Intel Mac can also build the Apple Silicon
+version: set MAC_TARGET_ARCH=arm64, and use python.org's "universal2" Python with
+packages that contain code for both processors (.github/workflows/build.yml does this).
 """
 
 import os
@@ -23,6 +24,35 @@ from appinfo import APP_ID, APP_NAME, BUNDLE_ID, VERSION  # noqa: E402
 def run(cmd):
     print(">", " ".join(str(c) for c in cmd), flush=True)
     subprocess.run([str(c) for c in cmd], check=True)
+
+
+# How macOS program files ("Mach-O") start: 32/64-bit in either byte order, and
+# "fat" files that hold code for more than one processor.
+MACHO_MAGIC = {bytes.fromhex(h) for h in (
+    "feedface", "cefaedfe", "feedfacf", "cffaedfe", "cafebabe", "bebafeca")}
+
+
+def check_processor(app, arch):
+    """Stop the build if any program file in the app has no code for `arch`."""
+    checked, wrong = 0, []
+    for folder, _, files in os.walk(app):
+        for name in files:
+            path = Path(folder) / name
+            if path.is_symlink():
+                continue
+            with open(path, "rb") as f:
+                if f.read(4) not in MACHO_MAGIC:
+                    continue
+            checked += 1
+            archs = subprocess.run(["lipo", "-archs", str(path)], capture_output=True,
+                                   text=True).stdout.split()
+            if arch not in archs:
+                wrong.append(f"{path.relative_to(app)}: {' '.join(archs) or 'unknown'}")
+    if not checked:
+        sys.exit(f"Found no program files in {app} to check")
+    if wrong:
+        sys.exit(f"These files in {app.name} have no {arch} code:\n  " + "\n  ".join(wrong))
+    print(f"Checked {checked} program files in {app.name}: all have {arch} code", flush=True)
 
 
 def main():
@@ -48,10 +78,16 @@ def main():
         run(common + ["--onefile", HERE / "roku_listen.pyw"])
         return
 
-    # macOS: an .app bundle
+    # macOS: an .app bundle, for this Mac's processor unless MAC_TARGET_ARCH says
+    # otherwise (arm64 = Apple Silicon, x86_64 = Intel).
+    target_arch = os.environ.get("MAC_TARGET_ARCH", "")
+    arch = target_arch or platform.machine()
     run(common + ["--onedir", "--icon", HERE / "assets" / "icon.icns",
-                  "--osx-bundle-identifier", BUNDLE_ID, HERE / "roku_listen.pyw"])
+                  "--osx-bundle-identifier", BUNDLE_ID]
+        + (["--target-arch", target_arch] if target_arch else [])
+        + [HERE / "roku_listen.pyw"])
     app = dist / f"{APP_ID}.app"
+    check_processor(app, arch)
     plist_path = app / "Contents" / "Info.plist"
     with open(plist_path, "rb") as f:
         plist = plistlib.load(f)
@@ -72,7 +108,7 @@ def main():
     # account needed). Apple Silicon Macs refuse to run unsigned code at all.
     identity = os.environ.get("MAC_SIGN_IDENTITY", "-")
     run(["codesign", "--force", "--deep", "--sign", identity, app])
-    arch = platform.machine()  # arm64 or x86_64
+    run(["codesign", "--verify", "--deep", "--strict", app])
     zip_path = dist / f"{APP_ID}-macOS-{'AppleSilicon' if arch == 'arm64' else 'Intel'}.zip"
     if zip_path.exists():
         zip_path.unlink()

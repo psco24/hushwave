@@ -69,7 +69,7 @@ python -m pip install -r requirements-build.txt
 python build.py
 ```
 
-This makes `dist/Hushwave.exe` on Windows, or `dist/Hushwave.app` plus a zip on a Mac. Each system has to build its own version.
+This makes `dist/Hushwave.exe` on Windows, or `dist/Hushwave.app` plus a zip on a Mac. Each system builds its own version; an Intel Mac can also build the Apple Silicon one (see the notes at the top of `build.py`).
 
 GitHub builds all three automatically (see `.github/workflows/build.yml`):
 

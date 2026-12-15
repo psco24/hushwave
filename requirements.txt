@@ -1,5 +1,8 @@
 # Needed to run the app from source
 websocket-client==1.9.2
 sounddevice==0.5.6
+# cffi comes with sounddevice. It is pinned so that the Mac build can combine the Intel
+# and Apple Silicon downloads of cffi, numpy and av (see .github/workflows/build.yml).
+cffi==2.1.1
 numpy==2.2.6
 av==17.1.0
