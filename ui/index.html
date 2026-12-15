@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hushwave</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<!-- Icons: 24 px line drawings, coloured by the text colour around them -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4.5" height="7" rx="2"/><rect x="16.5" y="14" width="4.5" height="7" rx="2"/></symbol>
+    <symbol id="i-remote" viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="5"/><circle cx="12" cy="8.5" r="2.2"/><path d="M10 14.5h.01M14 14.5h.01M10 17.5h.01M14 17.5h.01"/></symbol>
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3.5v7.5"/><path d="M6.6 7a7.6 7.6 0 1 0 10.8 0"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11.5 12 4.5l8 7"/><path d="M6.5 10v9.5h11V10"/><path d="M10.2 19.5v-4.8h3.6v4.8"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M9.5 6 4 11.5 9.5 17"/><path d="M4.5 11.5H14a5.5 5.5 0 0 1 5.5 5.5v1"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 4.5v15M5.5 8.25l13 7.5M5.5 15.75l13-7.5"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><path d="M4.8 12a7.2 7.2 0 1 0 2.1-5.1"/><path d="M4.8 4.6v4.1h4.1"/></symbol>
+    <symbol id="i-rew" viewBox="0 0 24 24"><path class="fill" d="M11 6.8 4.6 12l6.4 5.2zM19.4 6.8 13 12l6.4 5.2z"/></symbol>
+    <symbol id="i-fwd" viewBox="0 0 24 24"><path class="fill" d="M13 6.8 19.4 12 13 17.2zM4.6 6.8 11 12l-6.4 5.2z"/></symbol>
+    <symbol id="i-playpause" viewBox="0 0 24 24"><path class="fill" d="M4.5 6.8v10.4L11.2 12z"/><path d="M15.2 7v10M19.4 7v10"/></symbol>
+    <symbol id="i-vol-down" viewBox="0 0 24 24"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z"/><path d="M15.5 12h5"/></symbol>
+    <symbol id="i-vol-up" viewBox="0 0 24 24"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z"/><path d="M15.5 12h5M18 9.5v5"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z"/><path d="m15.8 9.8 4.4 4.4M20.2 9.8l-4.4 4.4"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.8 6.6a7.6 7.6 0 0 1 0 10.8"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="3"/><path d="M6.5 10h.01M9.5 10h.01M12.5 10h.01M15.5 10h.01M17.8 10h.01M7.5 14h9"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.2 4.2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4.2h-4.2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+    <symbol id="i-chev-down" viewBox="0 0 24 24"><path d="m6.5 9.5 5.5 5.5 5.5-5.5"/></symbol>
+    <symbol id="i-chev-up" viewBox="0 0 24 24"><path d="m6.5 14.5 5.5-5.5 5.5 5.5"/></symbol>
+    <symbol id="i-chev-left" viewBox="0 0 24 24"><path d="m14.5 6.5-5.5 5.5 5.5 5.5"/></symbol>
+    <symbol id="i-chev-right" viewBox="0 0 24 24"><path d="m9.5 6.5 5.5 5.5-5.5 5.5"/></symbol>
+    <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="13" rx="2.5"/><path d="M8.5 20.5h7"/></symbol>
+    <symbol id="i-stick" viewBox="0 0 24 24"><rect x="3" y="8.5" width="13" height="7" rx="2"/><path d="M16 10.5h3.5a1.5 1.5 0 0 1 1.5 1.5v0a1.5 1.5 0 0 1-1.5 1.5H16"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="3"/><circle cx="12" cy="14.5" r="3.2"/><path d="M12 7h.01"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M3.5 12h1.5M7.5 8.5v7M11 5.5v13M14.5 9v6M18 10.5v3M20.5 12h.01"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
+    <symbol id="i-live" viewBox="0 0 24 24"><rect x="2.5" y="7.5" width="19" height="12.5" rx="2.5"/><path d="m8 3 4 4.5L16 3"/></symbol>
+  </defs>
+</svg>
+
+<div class="ambient" aria-hidden="true">
+  <span class="blob b1"></span><span class="blob b2"></span><span class="blob b3"></span>
+</div>
+
+<div class="app">
+  <header class="topbar glass">
+    <button class="device-chip" id="deviceChip" title="Choose your Roku">
+      <span class="chip-art"><svg class="i"><use href="#i-tv"/></svg><span class="dot" id="chipDot"></span></span>
+      <span class="chip-text">
+        <span class="chip-name" id="deviceName">Looking for your Roku…</span>
+        <span class="chip-sub" id="deviceSub">Searching your network</span>
+      </span>
+      <svg class="i chev"><use href="#i-chev-down"/></svg>
+    </button>
+    <button class="icon-btn power tv-only" id="powerBtn" title="Turn the TV on or off"><svg class="i"><use href="#i-power"/></svg></button>
+  </header>
+
+  <main class="views">
+
+    <!-- Listen -->
+    <section class="view active" id="view-listen" data-view="listen">
+      <div class="card glass hero">
+        <button class="listen-btn" id="listenBtn" title="Start listening">
+          <span class="ring"></span>
+          <svg class="i"><use href="#i-headphones"/></svg>
+        </button>
+        <div class="hero-text">
+          <div class="hero-title">Private listening</div>
+          <div class="hero-status" id="listenStatus">Not listening</div>
+          <div class="hero-stats" id="listenStats">Tap the headphones to start</div>
+        </div>
+      </div>
+
+      <div class="card glass">
+        <div class="row-head">
+          <span class="label"><svg class="i"><use href="#i-volume"/></svg>Volume</span>
+          <span class="pill" id="volValue">80%</span>
+        </div>
+        <input type="range" class="slider" id="volume" min="0" max="150" step="1" value="80" aria-label="Volume">
+      </div>
+
+      <div class="card glass">
+        <div class="row-head">
+          <span class="label"><svg class="i"><use href="#i-speaker"/></svg>Play through</span>
+        </div>
+        <button class="select" id="outputSelect" aria-expanded="false">
+          <span id="outputName">System default</span>
+          <svg class="i"><use href="#i-chev-down"/></svg>
+        </button>
+        <div class="menu" id="outputMenu"></div>
+      </div>
+
+      <div class="card glass">
+        <div class="row-head">
+          <span class="label"><svg class="i"><use href="#i-sync"/></svg>Lip sync</span>
+          <button class="pill pill-btn" id="syncValue" title="Type an exact number">0 ms</button>
+          <input type="number" class="pill pill-input" id="syncInput" min="-1000" max="1000" step="1" hidden aria-label="Lip sync in milliseconds">
+        </div>
+        <div class="sync-row">
+          <button class="round-btn small" id="syncMinus" title="10 ms earlier ([)"><svg class="i"><use href="#i-minus"/></svg></button>
+          <input type="range" class="slider centered" id="sync" min="-1000" max="1000" step="10" value="0" aria-label="Lip sync">
+          <button class="round-btn small" id="syncPlus" title="10 ms later (])"><svg class="i"><use href="#i-plus"/></svg></button>
+        </div>
+        <div class="scale-labels"><span>Audio earlier</span><span>0</span><span>Audio later</span></div>
+        <div class="hint" id="syncDesc">No adjustment</div>
+      </div>
+
+      <div class="footnote" id="footnote">Hushwave · Not affiliated with Roku, Inc.</div>
+    </section>
+
+    <!-- Remote -->
+    <section class="view" id="view-remote" data-view="remote">
+      <div class="card glass remote">
+        <div class="remote-row">
+          <button class="round-btn" data-key="Back" title="Back (Backspace)"><svg class="i"><use href="#i-back"/></svg></button>
+          <button class="round-btn" data-key="Home" title="Home"><svg class="i"><use href="#i-home"/></svg></button>
+          <button class="round-btn" data-key="Info" title="Options"><svg class="i"><use href="#i-star"/></svg></button>
+        </div>
+        <div class="dpad">
+          <button class="dpad-arrow up" data-key="Up" title="Up"><svg class="i"><use href="#i-chev-up"/></svg></button>
+          <button class="dpad-arrow left" data-key="Left" title="Left"><svg class="i"><use href="#i-chev-left"/></svg></button>
+          <button class="dpad-arrow right" data-key="Right" title="Right"><svg class="i"><use href="#i-chev-right"/></svg></button>
+          <button class="dpad-arrow down" data-key="Down" title="Down"><svg class="i"><use href="#i-chev-down"/></svg></button>
+          <button class="dpad-ok" data-key="Select" title="OK (Enter)">OK</button>
+        </div>
+        <div class="remote-row">
+          <button class="round-btn" data-key="InstantReplay" title="Replay"><svg class="i"><use href="#i-replay"/></svg></button>
+          <button class="round-btn" data-key="Rev" title="Rewind"><svg class="i"><use href="#i-rew"/></svg></button>
+          <button class="round-btn" data-key="Play" title="Play/Pause (Space)"><svg class="i"><use href="#i-playpause"/></svg></button>
+          <button class="round-btn" data-key="Fwd" title="Fast forward"><svg class="i"><use href="#i-fwd"/></svg></button>
+        </div>
+        <div class="capsule tv-only" title="TV volume">
+          <button data-key="VolumeDown" title="TV volume down"><svg class="i"><use href="#i-vol-down"/></svg></button>
+          <button data-key="VolumeMute" title="Mute the TV"><svg class="i"><use href="#i-mute"/></svg></button>
+          <button data-key="VolumeUp" title="TV volume up"><svg class="i"><use href="#i-vol-up"/></svg></button>
+        </div>
+      </div>
+
+      <div class="card glass">
+        <div class="row-head">
+          <span class="label"><svg class="i"><use href="#i-keyboard"/></svg>Type on the TV</span>
+        </div>
+        <div class="field">
+          <input id="typeBox" placeholder="Type here to fill in a search box on the TV" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="hint">Letters go to the TV as you type. Press Enter when you're done.</div>
+      </div>
+
+      <div class="footnote" id="keysNote">Keys: arrows · Enter = OK · Backspace = Back · Space = Play/Pause</div>
+    </section>
+
+    <!-- Apps -->
+    <section class="view" id="view-apps" data-view="apps">
+      <div class="card glass now" id="nowCard">
+        <span class="now-icon" id="nowIcon"></span>
+        <span class="now-text">
+          <span class="now-label">On your TV now</span>
+          <span class="now-name" id="nowName">Home screen</span>
+        </span>
+        <button class="round-btn small" data-key="Home" title="Back to the home screen"><svg class="i"><use href="#i-home"/></svg></button>
+      </div>
+      <label class="search glass">
+        <svg class="i"><use href="#i-search"/></svg>
+        <input id="appSearch" placeholder="Search your apps" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="card glass grid-card">
+        <div class="app-grid" id="appGrid"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="tabbar glass" id="tabbar">
+    <span class="tab-indicator" id="tabIndicator"></span>
+    <button class="tab active" data-view="listen"><svg class="i"><use href="#i-headphones"/></svg><span>Listen</span></button>
+    <button class="tab" data-view="remote"><svg class="i"><use href="#i-remote"/></svg><span>Remote</span></button>
+    <button class="tab" data-view="apps"><svg class="i"><use href="#i-grid"/></svg><span>Apps</span></button>
+  </nav>
+</div>
+
+<!-- Roku picker -->
+<div class="sheet-backdrop" id="sheetBackdrop"></div>
+<div class="sheet glass" id="deviceSheet" role="dialog" aria-label="Choose your Roku">
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <h2>Your Rokus</h2>
+    <button class="icon-btn" id="sheetClose" title="Close"><svg class="i"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="device-list" id="deviceList"></div>
+  <div class="sheet-actions">
+    <button class="btn-glass" id="rescanBtn"><svg class="i"><use href="#i-refresh"/></svg>Search again</button>
+    <button class="btn-glass" id="addIpBtn"><svg class="i"><use href="#i-plus"/></svg>Add by IP address</button>
+  </div>
+  <form class="add-ip" id="addIpForm" hidden>
+    <div class="field"><input id="ipInput" placeholder="For example 192.168.1.20" inputmode="decimal" autocomplete="off"></div>
+    <button class="btn-accent" type="submit">Add</button>
+  </form>
+  <div class="hint center">On the Roku: Settings › Network › About shows its IP address.</div>
+</div>
+
+<div class="toast glass" id="toast" role="status"></div>
+
+<script src="app.js"></script>
+</body>
+</html>

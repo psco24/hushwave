@@ -95,8 +95,8 @@ jobs:
       - name: Install build tools
         run: python -m pip install -r requirements-build.txt
 
-      - name: Check the audio engine imports and decodes
-        run: python -c "import roku_core as r; print(r.output_devices.__doc__); import av; av.CodecContext.create('opus', 'r')"
+      - name: Check the audio engine imports and decodes, and the window library is there
+        run: python -c "import roku_core as r; print(r.output_devices.__doc__); import av; av.CodecContext.create('opus', 'r'); import webview"
 
       - name: Build
         shell: bash

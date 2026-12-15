@@ -65,11 +65,14 @@ def main():
         "--workpath", work, "--specpath", work, "--distpath", dist,
         "--paths", HERE,
         "--add-data", f"{HERE / 'assets'}{sep}assets",
+        "--add-data", f"{HERE / 'ui'}{sep}ui",   # the interface the window shows
         "--collect-binaries", "sounddevice", "--collect-data", "sounddevice",
         # Pillow only draws the icon (make_icon.py) and the app never uses it, but some
         # builds pull it in anyway. When an Intel Mac builds the Apple Silicon version,
         # Pillow's Intel-only files then stop the build, so always leave it out.
         "--exclude-module", "PIL",
+        # The window is a web view now (pywebview), so tkinter isn't needed
+        "--exclude-module", "tkinter",
     ]
 
     if sys.platform == "win32":
@@ -105,6 +108,9 @@ def main():
         "NSLocalNetworkUsageDescription":
             f"{APP_NAME} finds your Roku TV on your home network and receives its sound.",
         "LSApplicationCategoryType": "public.app-category.entertainment",
+        # The window shows its interface from a small web server inside the app, at
+        # 127.0.0.1: allow that plain-http connection on this computer only.
+        "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
     })
     with open(plist_path, "wb") as f:
         plistlib.dump(plist, f)

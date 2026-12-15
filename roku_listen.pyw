@@ -1,25 +1,56 @@
-"""Private listening for Roku TVs - small desktop app for Windows and macOS.
+"""Hushwave: private listening for Roku TVs, on Windows and macOS.
 
-Listen to your Roku's audio on this computer (headphones, Bluetooth, speakers),
-plus a basic remote. Settings live in the per-user settings folder: see settings_dir().
+Plays your Roku's sound on this computer (headphones, Bluetooth, speakers), and works
+as a remote that can also open the Roku's apps. The window is a web page (the ui
+folder) shown by the web view built into the system: Microsoft Edge WebView2 on
+Windows, WebKit on a Mac. This file connects that page to the engine in roku_core.py.
+
+Settings live in the per-user settings folder: see settings_dir().
 """
 
 from __future__ import annotations
 
+import base64
+import ipaddress
 import json
+import logging
 import os
 import queue
+import subprocess
 import sys
 import threading
-import tkinter as tk
+import time
+import urllib.error
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import ttk, simpledialog, messagebox
+from typing import Callable, Optional
 
 import roku_core as rc
 from appinfo import APP_ID, APP_NAME, OLD_APP_IDS, VERSION
 
+log = logging.getLogger("hushwave")
+
 IS_MAC = sys.platform == "darwin"
 IS_WIN = sys.platform == "win32"
+
+# Bundled by PyInstaller under _MEIPASS; next to this file when run from source.
+HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+WINDOW_BG = "#16161c"  # shown while the page loads: the page's own background colour
+
+# Lip sync range and step in milliseconds (negative = audio earlier), as on the page
+SYNC_MIN, SYNC_MAX = -1000, 1000
+SYSTEM_DEFAULT = "System default"
+VIEWS = ("listen", "remote", "apps")
+REMOTE_KEYS = {"Home", "Back", "Info", "Up", "Down", "Left", "Right", "Select", "Enter",
+               "Backspace", "InstantReplay", "Rev", "Fwd", "Play",
+               "VolumeUp", "VolumeDown", "VolumeMute"}
+LISTENING = ("connecting", "on", "warn")  # states in which a session is wanted
+# Roku OS 14.1 added a "Limited" choice there that blocks remote buttons (HTTP 403)
+REFUSED_HINT = ("The Roku refused. On the Roku, set Settings › System › Advanced system "
+                "settings › Control by mobile apps to Default.")
+WEBVIEW2_URL = "https://developer.microsoft.com/microsoft-edge/webview2/"
 
 
 def settings_dir(app_id: str = APP_ID) -> Path:
@@ -48,530 +79,667 @@ def _carry_over_old_settings() -> None:
             return
 
 
-# Fonts: Segoe UI on Windows; the system font on a Mac (Tk sizes run smaller there).
-FONT = "Segoe UI" if IS_WIN else ("Helvetica Neue" if IS_MAC else "TkDefaultFont")
-SYMBOL_FONT = "Segoe UI Symbol" if IS_WIN else FONT
-SIZE = 2 if IS_MAC else 0
-
-# Lip sync range and steps, in milliseconds (negative = audio earlier)
-SYNC_MIN, SYNC_MAX = -1000, 1000
-SYNC_STEP, SYNC_BIG_STEP = 10, 50
-
-BG = "#16161c"
-PANEL = "#202029"
-FG = "#e6e6ee"
-MUTED = "#8c8ca0"
-ACCENT = "#7c4dff"
-ACCENT_HI = "#9a75ff"
-GOOD = "#4fd18b"
-BAD = "#ff6b6b"
-
-
 def load_config() -> dict:
     try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
         return {}
 
 
-def save_config(cfg: dict) -> None:
-    try:
-        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+class Settings:
+    """config.json. Changes are written a moment later, so dragging a slider writes once.
+
+    Earlier versions of the app read the same file, so keys are only ever added."""
+
+    def __init__(self, lock: threading.RLock):
+        self.data = load_config()
+        self._lock = lock
+        self._timer: Optional[threading.Timer] = None
+
+    def save_soon(self, delay: float = 0.8) -> None:
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            self._timer = threading.Timer(delay, self.save)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def save(self) -> None:
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
+            text = json.dumps(self.data, indent=2)
+        try:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONFIG_PATH.with_suffix(".tmp")
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, CONFIG_PATH)  # never leaves a half-written file
+        except OSError:
+            log.exception("Could not save settings")
 
 
-class App:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.cfg = load_config()
-        self.devices: list[rc.RokuDevice] = []
-        self.session: rc.ListeningSession | None = None
-        self.events: queue.Queue = queue.Queue()
+class Emitter:
+    """Sends changes to the page: window.hushwave.emit(kind, data).
 
-        root.title(APP_NAME)
-        self._set_icon()
-        root.configure(bg=BG)
-        root.resizable(False, False)
-        self._style()
-        self._build()
-        self._bind_keys()
+    A change is sent as things are when it goes out, so a burst of changes goes as one.
+    Nothing goes until the page has its starting state (Api.get_state, then Api.ready):
+    anything older is already in that state."""
 
-        for d in self.cfg.get("devices", []):
-            self.devices.append(rc.RokuDevice(ip=d["ip"], name=d.get("name", "Roku"),
-                                              model=d.get("model", "")))
-        self._refresh_device_list(select_ip=self.cfg.get("last_ip"))
-        self._refresh_outputs()
-        self._load_sync_for_output()
+    def __init__(self, snapshot: Callable[[str], dict]):
+        self._snapshot = snapshot
+        self._window = None
+        self._kinds: list[str] = []
+        self._toasts: list[dict] = []
+        self._ready = False
+        self._cv = threading.Condition()
+        threading.Thread(target=self._loop, name="emit", daemon=True).start()
+
+    def attach(self, window) -> None:
+        self._window = window
+        window.events.closing += self.close
+
+    def close(self) -> None:
+        """The window is closing: it can't take any more changes."""
+        with self._cv:
+            self._ready = False
+
+    def reset(self) -> None:
+        with self._cv:
+            self._ready = False
+            self._kinds.clear()
+
+    def ready(self) -> None:
+        with self._cv:
+            self._ready = True
+            self._cv.notify()
+
+    def mark(self, *kinds: str) -> None:
+        with self._cv:
+            for kind in kinds:
+                if kind not in self._kinds:
+                    self._kinds.append(kind)
+            self._cv.notify()
+
+    def toast(self, text: str, bad: bool = False) -> None:
+        with self._cv:
+            self._toasts.append({"text": text, "bad": bad})
+            self._cv.notify()
+
+    def _loop(self) -> None:
+        while True:
+            with self._cv:
+                while not (self._ready and self._window is not None and (self._kinds or self._toasts)):
+                    self._cv.wait()
+                kinds, self._kinds = self._kinds, []
+                toasts, self._toasts = self._toasts, []
+            for kind in kinds:
+                self._send(kind, self._snapshot(kind))
+            for toast in toasts:
+                self._send("toast", toast)
+            time.sleep(0.03)  # let the next burst of changes collect
+
+    def _send(self, kind: str, data: dict) -> None:
+        try:
+            self._window.evaluate_js(f"window.hushwave.emit({json.dumps(kind)}, {json.dumps(data)})")
+        except Exception:
+            log.exception("Could not update the window (%s)", kind)
+
+
+class Hushwave:
+    """Everything the app knows and does. The page reaches it through Api."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.cfg = Settings(self.lock)
+        c = self.cfg.data
+        self.emitter = Emitter(self._snapshot)
+
+        # Rokus: dicts as saved in the settings, plus "online": True, False or None (not
+        # checked yet). The selected one is remembered as "last_ip".
+        self.devices: list[dict] = []
+        for d in c.get("devices", []):
+            if isinstance(d, dict) and d.get("ip") and not self._device(str(d["ip"])):
+                self.devices.append({
+                    "ip": str(d["ip"]), "name": d.get("name") or "Roku", "model": d.get("model", ""),
+                    "room": d.get("room", ""), "is_tv": bool(d.get("is_tv", False)),
+                    "serial": d.get("serial", ""), "private_listening": d.get("private_listening"),
+                    "online": None})
+        self.selected: Optional[str] = c.get("last_ip") or None
+        if self.selected and not self._device(self.selected):
+            self.devices.append({"ip": self.selected, "name": "Roku", "online": None})
+        self.searching = False
+        self._scanning = False
+
+        # Listening: state is off, connecting, on, warn (on, but no sound arriving) or error
+        self.listen = {"state": "off", "status": "Not listening", "stats": ""}
+        self.session: Optional[rc.ListeningSession] = None
+        self.volume = max(0, min(150, int(c.get("volume", 80))))
+        self.outputs: list[str] = []
+        self._output_ids: list[tuple[int, str]] = []
+        self.output: str = c.get("output", SYSTEM_DEFAULT)
+        self.sync = 0
+        self._sync_owner: Optional[str] = None  # the output the lip sync value belongs to
+
+        # Apps on the selected Roku. An app's icon is None until fetched, then a data:
+        # URL, or "" if the Roku has none.
+        self.apps: list[dict] = []
+        self._apps_for: Optional[str] = None
+        self.active: Optional[str] = None
+        self.active_name = ""
+        self._icons: dict[tuple[str, str, str], str] = {}
+
+        self.view = c.get("view") if c.get("view") in VIEWS else "listen"
+        self._audio_q: queue.Queue = queue.Queue()
+        self._remote_q: queue.Queue = queue.Queue()
+        self._poke = threading.Event()  # check the selected Roku now
+        self._last_toast = ("", 0.0)
+
+    def start(self, window) -> None:
+        self.emitter.attach(window)
+        for target, name in ((self._audio_loop, "audio"), (self._remote_loop, "remote"),
+                             (self._watch_loop, "watch"), (self._stats_loop, "stats")):
+            threading.Thread(target=target, name=name, daemon=True).start()
+        self._audio(lambda: (self._scan_outputs(reinit=False), self._load_sync_for_output()))
         self.rescan()
-        root.after(100, self._pump)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # ------------------------------------------------------------ layout --
+    def shutdown(self) -> None:
+        with self.lock:
+            s, self.session = self.session, None
+        if s:
+            s.stop()
+        self.cfg.save()
 
-    def _set_icon(self):
-        # Bundled by PyInstaller under _MEIPASS; next to this file when run from source.
-        base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-        if IS_MAC:
-            return  # the .app bundle's icon is used for the Dock and window
-        if not IS_WIN:
-            try:
-                self._icon_img = tk.PhotoImage(file=str(base / "assets" / "icon.png"))
-                self.root.iconphoto(True, self._icon_img)
-            except Exception:
-                pass
-            return
-        ico = base / "assets" / "icon.ico"
-        try:
-            self.root.iconbitmap(default=str(ico))  # also applies to dialogs
-        except Exception:
-            return
-        # Tk hands Windows a 32 px taskbar icon regardless of display scaling, which
-        # looks blurry on high-DPI screens. Load the right sizes from the .ico ourselves.
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            user32.LoadImageW.restype = ctypes.c_void_p
-            user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
-                                          ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-            user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
-                                            ctypes.c_void_p, ctypes.c_void_p]
-            self.root.update_idletasks()
-            hwnd = int(self.root.wm_frame(), 16)
-            self._icons = []
-            for which, metric in ((1, 11), (0, 49)):  # ICON_BIG/SM_CXICON, ICON_SMALL/SM_CXSMICON
-                px = user32.GetSystemMetrics(metric)
-                h = user32.LoadImageW(None, str(ico), 1, px, px, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
-                if h:
-                    self._icons.append(h)  # keep the handles alive for the app's lifetime
-                    user32.SendMessageW(hwnd, 0x80, which, h)  # WM_SETICON
-        except Exception:
-            pass
+    # -------------------------------------------------------------- page --
 
-    def _style(self):
-        s = ttk.Style(self.root)
-        s.theme_use("clam")
-        s.configure(".", background=BG, foreground=FG, fieldbackground=PANEL,
-                    bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL,
-                    troughcolor=PANEL, font=(FONT, 10 + SIZE))
-        s.configure("TLabel", background=BG, foreground=FG)
-        s.configure("Muted.TLabel", foreground=MUTED, font=(FONT, 9 + SIZE))
-        s.configure("Small.TLabel", foreground="#5c5c70", font=(FONT, 8 + SIZE))
-        s.configure("Status.TLabel", font=(FONT, 10 + SIZE, "bold"))
-        s.configure("TFrame", background=BG)
-        s.configure("Panel.TFrame", background=PANEL)
-        s.configure("TButton", background=PANEL, foreground=FG, padding=6, borderwidth=0)
-        s.map("TButton", background=[("active", "#2d2d3a"), ("pressed", "#383848")])
-        s.configure("Remote.TButton", font=(SYMBOL_FONT, 12 + SIZE), padding=(10, 8))
-        s.configure("Big.TButton", background=ACCENT, foreground="white",
-                    font=(FONT, 12 + SIZE, "bold"), padding=(10, 12))
-        s.map("Big.TButton", background=[("active", ACCENT_HI), ("disabled", "#3a3a48")])
-        s.configure("TCombobox", arrowcolor=FG, foreground=FG, padding=4)
-        s.map("TCombobox", fieldbackground=[("readonly", PANEL)],
-              foreground=[("readonly", FG)], selectbackground=[("readonly", PANEL)],
-              selectforeground=[("readonly", FG)])
-        self.root.option_add("*TCombobox*Listbox.background", PANEL)
-        self.root.option_add("*TCombobox*Listbox.foreground", FG)
-        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
-        # Slider handle in the accent colour so its position is easy to read
-        s.configure("Horizontal.TScale", background=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT,
-                    bordercolor=BG, troughcolor=PANEL, gripcount=0)
-        s.map("Horizontal.TScale", background=[("active", ACCENT_HI)],
-              lightcolor=[("active", ACCENT_HI)], darkcolor=[("active", ACCENT_HI)])
-        s.configure("TEntry", foreground=FG, fieldbackground=PANEL, insertcolor=FG, padding=3)
-        s.map("TEntry", bordercolor=[("focus", ACCENT)], lightcolor=[("focus", ACCENT)])
+    def _public_device(self, d: dict) -> dict:
+        return {k: d.get(k) for k in ("ip", "name", "model", "room", "is_tv",
+                                      "private_listening", "online")}
 
-    def _build(self):
-        pad = dict(padx=16)
-        outer = ttk.Frame(self.root, padding=(0, 14, 0, 14))
-        outer.pack(fill="both", expand=True)
+    def _snapshot(self, kind: str) -> dict:
+        with self.lock:
+            if kind == "devices":
+                return {"devices": [self._public_device(d) for d in self.devices],
+                        "selected": self.selected, "searching": self.searching}
+            if kind == "listen":
+                return dict(self.listen)
+            if kind == "apps":
+                return {"apps": [dict(a) for a in self.apps], "active": self.active,
+                        "active_name": self.active_name}
+            if kind == "icons":
+                return {"icons": {a["id"]: a["icon"] for a in self.apps if a["icon"] is not None}}
+            if kind == "active":
+                return {"active": self.active, "active_name": self.active_name}
+            if kind == "outputs":
+                return {"outputs": list(self.outputs), "output": self.output}
+            if kind == "sync":
+                return {"sync": self.sync}
+        return {}
 
-        ttk.Label(outer, text="Roku", style="Muted.TLabel").pack(anchor="w", **pad)
-        row = ttk.Frame(outer)
-        row.pack(fill="x", pady=(2, 10), **pad)
-        self.device_var = tk.StringVar()
-        self.device_box = ttk.Combobox(row, textvariable=self.device_var, state="readonly", width=40)
-        self.device_box.pack(side="left", fill="x", expand=True)
-        self.device_box.bind("<<ComboboxSelected>>", lambda e: self._on_device_selected())
-        ttk.Button(row, text="⟳", width=3, command=self.rescan).pack(side="left", padx=(6, 0))
-        ttk.Button(row, text="+ IP", width=5, command=self.add_ip).pack(side="left", padx=(6, 0))
+    def page_state(self) -> dict:
+        self.emitter.reset()  # what is waiting to be sent is in this state too
+        state: dict = {}
+        for kind in ("devices", "apps", "outputs", "sync"):
+            state.update(self._snapshot(kind))
+        with self.lock:
+            state.update(listen=dict(self.listen), volume=self.volume, view=self.view,
+                         version=f"{APP_NAME} {VERSION}",
+                         platform="mac" if IS_MAC else "windows" if IS_WIN else "other")
+        return state
 
-        self.listen_btn = ttk.Button(outer, text="🎧  Start listening", style="Big.TButton",
-                                     command=self.toggle)
-        self.listen_btn.pack(fill="x", pady=(0, 8), **pad)
+    def toast(self, text: str, bad: bool = False) -> None:
+        now = time.monotonic()
+        if self._last_toast[0] == text and now - self._last_toast[1] < 3:
+            return  # the same message again, such as for each key while the Roku is off
+        self._last_toast = (text, now)
+        self.emitter.toast(text, bad)
 
-        self.status_var = tk.StringVar(value="Not listening")
-        self.status_lbl = ttk.Label(outer, textvariable=self.status_var, style="Status.TLabel",
-                                    wraplength=330)
-        self.status_lbl.pack(anchor="w", **pad)
-        self.stats_var = tk.StringVar(value="")
-        ttk.Label(outer, textvariable=self.stats_var, style="Muted.TLabel").pack(anchor="w", **pad)
-
-        # Volume
-        ttk.Label(outer, text="Volume", style="Muted.TLabel").pack(anchor="w", pady=(12, 0), **pad)
-        vrow = ttk.Frame(outer)
-        vrow.pack(fill="x", **pad)
-        self.vol_var = tk.DoubleVar(value=self.cfg.get("volume", 80))
-        ttk.Scale(vrow, from_=0, to=150, variable=self.vol_var,
-                  command=lambda v: self._on_volume()).pack(side="left", fill="x", expand=True)
-        self.vol_lbl = ttk.Label(vrow, width=5, anchor="e")
-        self.vol_lbl.pack(side="left")
-
-        # Output device
-        ttk.Label(outer, text="Play through", style="Muted.TLabel").pack(anchor="w", pady=(10, 0), **pad)
-        self.out_var = tk.StringVar()
-        self.out_box = ttk.Combobox(outer, textvariable=self.out_var, state="readonly")
-        self.out_box.pack(fill="x", **pad)
-        self.out_box.bind("<<ComboboxSelected>>", lambda e: self._on_output_selected())
-        self.out_box.bind("<Button-1>", lambda e: self._refresh_outputs(keep=True), add="+")
-
-        # Lip sync: one signed value, negative = audio earlier, positive = audio later
-        self.sync_ms = 0
-        self._sync_save_job = None
-        self._sync_owner = None  # output device the current value belongs to
-        self._trough_job = None
-        srow = ttk.Frame(outer)
-        srow.pack(fill="x", pady=(10, 2), **pad)
-        ttk.Label(srow, text="Lip sync", style="Muted.TLabel").pack(side="left")
-        ttk.Label(srow, text="ms", style="Muted.TLabel").pack(side="right")
-        self.sync_text = tk.StringVar(value="0")
-        self.sync_entry = ttk.Entry(srow, textvariable=self.sync_text, width=6, justify="right")
-        self.sync_entry.pack(side="right", padx=(0, 4))
-        for seq in ("<Return>", "<KP_Enter>", "<FocusOut>"):
-            self.sync_entry.bind(seq, self._on_sync_typed)
-        self.sync_entry.bind("<Escape>", lambda e: (self._show_sync(), self.root.focus_set()))
-        drow = ttk.Frame(outer)
-        drow.pack(fill="x", **pad)
-        ttk.Button(drow, text="−", width=3,
-                   command=lambda: self.nudge_sync(-SYNC_STEP)).pack(side="left")
-        self.sync_var = tk.DoubleVar(value=0)
-        self.sync_scale = ttk.Scale(drow, from_=SYNC_MIN, to=SYNC_MAX, variable=self.sync_var,
-                                    command=lambda v: self._on_sync_slider())
-        self.sync_scale.pack(side="left", fill="x", expand=True, padx=6)
-        self.sync_scale.bind("<Button-1>", self._sync_trough_press)
-        self.sync_scale.bind("<ButtonRelease-1>", self._sync_trough_release)
-        self.sync_scale.bind("<Double-Button-1>", lambda e: (self._set_sync(0), "break")[1])
-        ttk.Button(drow, text="+", width=3,
-                   command=lambda: self.nudge_sync(SYNC_STEP)).pack(side="left")
-        lrow = ttk.Frame(outer)
-        lrow.pack(fill="x", **pad)
-        ttk.Label(lrow, text="◀ audio earlier", style="Muted.TLabel").pack(side="left")
-        ttk.Label(lrow, text="audio later ▶", style="Muted.TLabel").pack(side="right")
-        ttk.Label(lrow, text="0", style="Muted.TLabel").place(relx=0.5, rely=0, anchor="n")
-        self.sync_desc = ttk.Label(outer, style="Muted.TLabel")
-        self.sync_desc.pack(anchor="w", **pad)
-
-        # Remote
-        ttk.Label(outer, text="Remote", style="Muted.TLabel").pack(anchor="w", pady=(14, 4), **pad)
-        remote = ttk.Frame(outer)
-        remote.pack(**pad)
-        b = lambda parent, txt, key, **kw: ttk.Button(
-            parent, text=txt, style="Remote.TButton", width=kw.pop("width", 4),
-            command=lambda: self.press(key))
-        top = ttk.Frame(remote)
-        top.pack(pady=(0, 6))
-        b(top, "↩", "Back").pack(side="left", padx=3)
-        b(top, "⌂", "Home").pack(side="left", padx=3)
-        b(top, "✱", "Info").pack(side="left", padx=3)
-        pad_ = ttk.Frame(remote)
-        pad_.pack()
-        b(pad_, "▲", "Up").grid(row=0, column=1, padx=3, pady=3)
-        b(pad_, "◀", "Left").grid(row=1, column=0, padx=3, pady=3)
-        b(pad_, "OK", "Select").grid(row=1, column=1, padx=3, pady=3)
-        b(pad_, "▶", "Right").grid(row=1, column=2, padx=3, pady=3)
-        b(pad_, "▼", "Down").grid(row=2, column=1, padx=3, pady=3)
-        media = ttk.Frame(remote)
-        media.pack(pady=(6, 0))
-        b(media, "↺", "InstantReplay").pack(side="left", padx=3)
-        b(media, "⏪", "Rev").pack(side="left", padx=3)
-        b(media, "⏯", "Play").pack(side="left", padx=3)
-        b(media, "⏩", "Fwd").pack(side="left", padx=3)
-
-        back_key = "delete" if IS_MAC else "Backspace"
-        ttk.Label(outer, text=f"Keys: arrows, Enter = OK, {back_key} = Back, Space = Play/Pause\n"
-                              "Lip sync: [ and ] = ±10 ms, Shift ±50 ms, double-click slider = 0",
-                  style="Muted.TLabel", justify="center").pack(pady=(12, 0), **pad)
-        ttk.Label(outer, text=f"{APP_NAME} {VERSION} · Not affiliated with Roku, Inc.",
-                  style="Small.TLabel").pack(pady=(8, 0), **pad)
-
-        self._on_volume(save=False)
-        self._show_sync()
-
-        # Keep keyboard focus on the window so arrow/space keys drive the remote
-        # instead of a focused button or slider.
-        def walk(w):
-            for c in w.winfo_children():
-                if isinstance(c, (ttk.Button, ttk.Scale)):
-                    c.configure(takefocus=0)
-                walk(c)
-        walk(self.root)
-        for box in (self.device_box, self.out_box):
-            box.bind("<<ComboboxSelected>>", lambda e: self.root.focus_set(), add="+")
-
-    def _bind_keys(self):
-        keymap = {"<Up>": "Up", "<Down>": "Down", "<Left>": "Left", "<Right>": "Right",
-                  "<Return>": "Select", "<BackSpace>": "Back", "<space>": "Play"}
-        for seq, key in keymap.items():
-            self.root.bind(seq, lambda e, k=key: self._key_event(e, k))
-        nudges = {"<bracketleft>": -SYNC_STEP, "<bracketright>": SYNC_STEP,
-                  "<braceleft>": -SYNC_BIG_STEP, "<braceright>": SYNC_BIG_STEP}
-        for seq, delta in nudges.items():
-            self.root.bind(seq, lambda e, d=delta: self._nudge_key(e, d))
-
-    def _typing(self, event) -> bool:
-        return isinstance(event.widget, (tk.Entry, ttk.Entry))
-
-    def _key_event(self, event, key):
-        if self._typing(event):
-            return None  # let the lip-sync box handle its own keys
-        if isinstance(event.widget, (ttk.Combobox, ttk.Scale)) and key in ("Up", "Down", "Left", "Right"):
-            self.root.focus_set()  # don't let combobox/slider eat arrow keys
-        self.press(key)
-        return "break"
-
-    def _nudge_key(self, event, delta):
-        if self._typing(event):
-            return None
-        self.nudge_sync(delta)
-        return "break"
+    def set_view(self, name: str) -> None:
+        if name in VIEWS:
+            with self.lock:
+                self.view = name
+                self.cfg.data["view"] = name
+            self.cfg.save_soon()
 
     # ----------------------------------------------------------- devices --
 
-    def _selected_device(self) -> rc.RokuDevice | None:
-        i = self.device_box.current()
-        return self.devices[i] if 0 <= i < len(self.devices) else None
+    def _device(self, ip: Optional[str]) -> Optional[dict]:
+        return next((d for d in self.devices if d["ip"] == ip), None)
 
-    def _refresh_device_list(self, select_ip: str | None = None):
-        self.device_box["values"] = [d.label() for d in self.devices]
-        idx = next((i for i, d in enumerate(self.devices) if d.ip == select_ip), None)
-        if idx is None and self.devices and self.device_box.current() < 0:
-            idx = 0
-        if idx is not None:
-            self.device_box.current(idx)
-        if not self.devices:
-            self.device_var.set("Searching for Rokus...")
+    def _name(self, ip: Optional[str]) -> str:
+        d = self._device(ip)
+        return d["name"] if d else "The Roku"
 
-    def _remember_devices(self):
-        self.cfg["devices"] = [dict(ip=d.ip, name=d.name, model=d.model) for d in self.devices]
-        sel = self._selected_device()
-        if sel:
-            self.cfg["last_ip"] = sel.ip
-        save_config(self.cfg)
+    def _merge(self, found: rc.RokuDevice) -> dict:
+        """Add a Roku that answered, or update the saved one (caller holds the lock)."""
+        d = None
+        if found.serial:
+            d = next((x for x in self.devices if x.get("serial") == found.serial), None)
+        d = d or self._device(found.ip)
+        if d is None:
+            d = {"ip": found.ip}
+            self.devices.append(d)
+        elif d["ip"] != found.ip:  # the same Roku, at a new address from the router
+            self.devices = [x for x in self.devices if x is d or x["ip"] != found.ip]
+            if self.selected == d["ip"]:
+                self.selected = found.ip
+                self._apps_for = None
+        d["ip"] = found.ip
+        for key in ("name", "model", "room", "serial"):
+            value = getattr(found, key)
+            if value:
+                d[key] = value
+        if found.serial:  # its details came through, not just its address
+            d["is_tv"] = found.is_tv
+        if found.private_listening is not None:
+            d["private_listening"] = found.private_listening
+        d["online"] = True
+        return d
 
-    def _on_device_selected(self):
-        self._remember_devices()
+    def _save_devices(self) -> None:
+        with self.lock:
+            self.cfg.data["devices"] = [{k: v for k, v in d.items() if k != "online"}
+                                        for d in self.devices]
+            if self.selected:
+                self.cfg.data["last_ip"] = self.selected
+            else:
+                self.cfg.data.pop("last_ip", None)
+        self.cfg.save_soon()
 
-    def rescan(self):
-        self.set_status("Searching for Rokus on your network...", MUTED)
+    def rescan(self) -> None:
+        with self.lock:
+            if self._scanning:
+                return
+            self._scanning = self.searching = True
+        self.emitter.mark("devices")
+        threading.Thread(target=self._scan, name="scan", daemon=True).start()
 
-        def work():
-            try:
-                found = rc.discover()
-            except Exception as e:
-                found = []
-            self.events.put(("discovered", found))
-        threading.Thread(target=work, daemon=True).start()
-
-    def _merge_devices(self, found: list[rc.RokuDevice]):
-        current = self._selected_device()
-        by_ip = {d.ip: d for d in self.devices}
-        for d in found:
-            by_ip[d.ip] = d
-        self.devices = list(by_ip.values())
-        self._refresh_device_list(select_ip=current.ip if current else self.cfg.get("last_ip"))
-        self._remember_devices()
-
-    def add_ip(self):
-        ip = simpledialog.askstring(APP_NAME, "Roku IP address\n(Roku: Settings > Network > About)",
-                                    parent=self.root)
-        if not ip:
-            return
-        ip = ip.strip()
-
-        def work():
-            try:
-                self.events.put(("discovered", [rc.query_device(ip)]))
-                self.events.put(("select", ip))
-            except Exception:
-                self.events.put(("status", (f"No Roku answered at {ip}", BAD)))
-        threading.Thread(target=work, daemon=True).start()
-
-    # ------------------------------------------------------------ output --
-
-    def _refresh_outputs(self, keep: bool = False):
+    def _scan(self) -> None:
         try:
-            if not (self.session and self.session.running):
-                rc.sd._terminate()
-                rc.sd._initialize()  # pick up newly connected headphones
-            self.outputs = rc.output_devices()
+            found = rc.discover()
         except Exception:
-            self.outputs = []
-        names = ["System default"] + [n for _, n in self.outputs]
-        self.out_box["values"] = names
-        want = self.out_var.get() if keep else self.cfg.get("output", "System default")
-        self.out_var.set(want if want in names else "System default")
+            log.exception("Searching for Rokus failed")
+            found = []
+        seen = {f.ip for f in found}
+        with self.lock:
+            missing = [d["ip"] for d in self.devices if d["ip"] not in seen]
 
-    def _output_index(self):
-        name = self.out_var.get()
-        if name == "System default":
-            self._refresh_outputs(keep=True)
+        # Saved Rokus that didn't answer the search: ask them directly, as some networks
+        # don't pass the search message on.
+        def ask(ip: str) -> Optional[rc.RokuDevice]:
+            try:
+                return rc.query_device(ip, timeout=2.5)
+            except Exception:
+                return None
+        with ThreadPoolExecutor(4) as pool:
+            answers = dict(zip(missing, pool.map(ask, missing)))
+
+        with self.lock:
+            for f in found:
+                self._merge(f)
+            for ip, f in answers.items():
+                if f:
+                    self._merge(f)
+                elif self._device(ip):
+                    self._device(ip)["online"] = False
+            if not self._device(self.selected):
+                online = [d for d in self.devices if d.get("online")]
+                pick = next((d for d in online if d.get("private_listening") is not False),
+                            online[0] if online else None)
+                self.selected = pick["ip"] if pick else None
+            self._scanning = self.searching = False
+        self._save_devices()
+        self.emitter.mark("devices", "apps")
+        self._poke.set()  # load the apps of the selected Roku
+
+    def add_device(self, text: str) -> dict:
+        ip = str(text or "").strip()
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            return {"ok": False, "error": "That isn't an IP address. One looks like 192.168.1.20."}
+        try:
+            found = rc.query_device(ip)
+        except Exception:
+            return {"ok": False, "error": f"No Roku answered at {ip}. Check the address, and "
+                                          "that this computer is on the same network."}
+        with self.lock:
+            d = self._merge(found)
+        self.select_device(d["ip"])
+        self._save_devices()
+        self.emitter.mark("devices")
+        return {"ok": True}
+
+    def select_device(self, ip: str) -> None:
+        with self.lock:
+            if not self._device(ip) or ip == self.selected:
+                return
+            was_listening = self.listen["state"] in LISTENING
+            old = self.selected
+            self.selected = ip
+            self.apps, self._apps_for, self.active, self.active_name = [], None, None, ""
+        if was_listening:
+            self.stop_listening()
+            self.toast(f"Stopped listening to {self._name(old)}")
+        self._save_devices()
+        self.emitter.mark("devices", "apps")
+        self._poke.set()
+
+    def forget_device(self, ip: str) -> None:
+        with self.lock:
+            d = self._device(ip)
+            if not d or (ip == self.selected and self.listen["state"] in LISTENING):
+                return
+            self.devices.remove(d)
+            if self.selected == ip:
+                self.selected = None
+                self.apps, self._apps_for, self.active, self.active_name = [], None, None, ""
+        self._save_devices()
+        self.emitter.mark("devices", "apps")
+
+    def _set_online(self, ip: str, online: bool) -> None:
+        with self.lock:
+            d = self._device(ip)
+            if not d or d.get("online") == online:
+                return
+            d["online"] = online
+        self.emitter.mark("devices", "active")
+
+    def _watch_loop(self) -> None:
+        """Every few seconds: is the selected Roku answering, and what's on its screen?"""
+        watched, fails = None, 0
+        while True:
+            ip = self.selected
+            if ip != watched:
+                watched, fails = ip, 0
+            if ip:
+                try:
+                    app = rc.query_active_app(ip, timeout=2.5)
+                except Exception:
+                    fails += 1
+                    if fails == 2:
+                        self._set_online(ip, False)
+                else:
+                    fails = 0
+                    self._set_online(ip, True)
+                    with self.lock:
+                        here = self.selected == ip
+                        new_id = app.id if app else None
+                        changed = here and (new_id, app.name if app else "") != (self.active, self.active_name)
+                        if changed:
+                            self.active, self.active_name = new_id, app.name if app else ""
+                        need_apps = here and self._apps_for != ip
+                    if changed:
+                        self.emitter.mark("active")
+                    if need_apps:
+                        self._load_apps(ip)
+            self._poke.wait(3.0)
+            self._poke.clear()
+
+    def _poke_after(self, *delays: float) -> None:
+        for delay in delays:
+            t = threading.Timer(delay, self._poke.set)
+            t.daemon = True
+            t.start()
+
+    def _load_apps(self, ip: str) -> None:
+        try:
+            apps = rc.query_apps(ip)
+        except Exception:
+            log.exception("Could not get the app list from %s", ip)
+            return
+        with self.lock:
+            if self.selected != ip:
+                return
+            owner = (self._device(ip) or {}).get("serial") or ip
+            self.apps = [{"id": a.id, "name": a.name,
+                          "icon": self._icons.get((owner, a.id, a.version))} for a in apps]
+            self._apps_for = ip
+            todo = [a for a in apps if (owner, a.id, a.version) not in self._icons]
+        self.emitter.mark("apps")
+        if not todo:
+            return
+
+        def fetch(app: rc.RokuApp) -> tuple[str, str]:
+            try:
+                data, kind = rc.query_icon(ip, app.id)
+            except Exception:
+                return app.id, ""
+            if not kind.startswith("image/") or not data:
+                return app.id, ""
+            uri = f"data:{kind};base64,{base64.b64encode(data).decode('ascii')}"
+            self._icons[(owner, app.id, app.version)] = uri
+            return app.id, uri
+        with ThreadPoolExecutor(6) as pool:
+            icons = dict(pool.map(fetch, todo))
+        with self.lock:
+            if self._apps_for != ip:
+                return
+            for a in self.apps:
+                if a["icon"] is None:
+                    a["icon"] = icons.get(a["id"], "")
+        self.emitter.mark("icons")
+
+    # ------------------------------------------------------------ remote --
+
+    def remote(self, kind: str, *args) -> None:
+        if kind == "key" and args[0] not in REMOTE_KEYS:
+            return
+        if not self.selected:
+            self.toast("Choose your Roku first")
+            return
+        self._remote_q.put((kind, args))
+
+    def _remote_loop(self) -> None:
+        """Remote commands, one at a time and in order (typing needs that)."""
+        while True:
+            kind, args = self._remote_q.get()
+            ip = self.selected
+            if not ip:
+                continue
+            try:
+                if kind == "key":
+                    rc.keypress(ip, args[0])
+                elif kind == "text":
+                    rc.type_text(ip, args[0], args[1])
+                elif kind == "launch":
+                    rc.launch(ip, args[0])
+                elif kind == "power":
+                    mode = rc.query_device(ip, timeout=2.5).power_mode
+                    rc.keypress(ip, "PowerOff" if mode == "PowerOn" else "PowerOn")
+            except urllib.error.HTTPError as e:
+                log.warning("Roku answered %s to %s %s", e.code, kind, args)
+                self.toast(REFUSED_HINT if e.code == 403 else "The Roku didn't accept that", bad=True)
+            except Exception as e:
+                log.warning("Remote %s %s failed: %s", kind, args, e)
+                while not self._remote_q.empty():  # don't make the next ones wait for it too
+                    try:
+                        self._remote_q.get_nowait()
+                    except queue.Empty:
+                        break
+                self.toast(f"{self._name(ip)} isn't answering", bad=True)
+            else:
+                if kind == "launch":
+                    self._poke_after(1.5, 4.0)  # see the app open
+                elif kind == "key" and args[0] in ("Home", "Back", "Select"):
+                    self._poke_after(1.5)
+
+    # --------------------------------------------------------- listening --
+
+    def _audio(self, job: Callable[[], object]) -> None:
+        """Run on the audio thread, which does everything that touches the sound system."""
+        self._audio_q.put(job)
+
+    def _audio_loop(self) -> None:
+        while True:
+            job = self._audio_q.get()
+            try:
+                job()
+            except Exception:
+                log.exception("Audio task failed")
+
+    def _set_listen(self, state: str, status: str, stats: str = "") -> None:
+        with self.lock:
+            self.listen = {"state": state, "status": status, "stats": stats}
+        self.emitter.mark("listen")
+
+    def toggle_listening(self) -> dict:
+        with self.lock:
+            busy = self.listen["state"] in LISTENING
+            dev = self._device(self.selected)
+        if busy:
+            self.stop_listening()
+            return {}
+        if not dev:
+            return {"need_device": True}
+        if dev.get("private_listening") is False:
+            self._set_listen("error", f"{dev['name']} doesn't offer private listening")
+            return {}
+        self._set_listen("connecting", f"Connecting to {dev['name']}…")
+        ip = dev["ip"]
+        self._audio(lambda: self._start_listening(ip))
+        return {}
+
+    def stop_listening(self) -> None:
+        self._set_listen("off", "Not listening")
+        self._audio(self._stop_session)
+
+    def _stop_session(self) -> None:
+        with self.lock:
+            s, self.session = self.session, None
+        if s:
+            s.stop()
+
+    def _start_listening(self, ip: str) -> None:
+        with self.lock:
+            if self.selected != ip or self.listen["state"] != "connecting":
+                return  # stopped again before it began
+            name = self._name(ip)
+        try:
+            device = self._output_index()
+            self._load_sync_for_output()
+            holder: list[rc.ListeningSession] = []
+            s = rc.ListeningSession(
+                ip, device=device, volume=self.volume / 100.0, sync_ms=self.sync,
+                on_status=lambda text: self._on_status(holder[0] if holder else None, text, name))
+            holder.append(s)
+            with self.lock:
+                self.session = s
+            s.start()
+        except Exception as e:
+            log.exception("Could not start listening")
+            with self.lock:
+                self.session = None
+            self._set_listen("error", f"Couldn't start: {e}")
+
+    def _on_status(self, s: Optional[rc.ListeningSession], text: str, name: str) -> None:
+        """Messages from the listening session, on its own threads."""
+        with self.lock:
+            if s is None or s is not self.session:
+                return  # from a session that has since been stopped
+            stats = self.listen["stats"]
+            if s.error:
+                self.session = None
+                self.listen = {"state": "error", "status": text, "stats": ""}
+            elif text == "Listening":
+                self.listen = {"state": "on", "status": text, "stats": stats}
+            elif text.startswith("No audio"):
+                self.listen = {"state": "warn", "status": text, "stats": stats}
+            elif self.listen["state"] == "connecting":
+                if text.startswith("Connecting to"):
+                    text = f"Connecting to {name}…"
+                self.listen = {"state": "connecting", "status": text.replace("...", "…"),
+                               "stats": ""}
+        self.emitter.mark("listen")
+
+    def _stats_loop(self) -> None:
+        while True:
+            time.sleep(1.0)
+            with self.lock:
+                s = self.session
+                if not s or self.listen["state"] not in ("on", "warn"):
+                    continue
+            if not (s.packets and s.sink):
+                continue
+            stats = (f"{s.local_ip} · buffer {s.sink.buffered_ms()} ms · lost {s.lost} · "
+                     f"glitches {s.sink.underruns}")
+            with self.lock:
+                if s is not self.session or self.listen["stats"] == stats:
+                    continue
+                self.listen = dict(self.listen, stats=stats)
+            self.emitter.mark("listen")
+
+    def set_volume(self, value) -> None:
+        v = max(0, min(150, int(round(float(value)))))
+        with self.lock:
+            self.volume = v
+            self.cfg.data["volume"] = v
+            s = self.session
+        if s:
+            s.set_volume(v / 100.0)
+        self.cfg.save_soon()
+
+    # ------------------------------------------------- output, lip sync --
+
+    def refresh_outputs(self) -> None:
+        self._audio(lambda: self._scan_outputs(reinit=True))
+
+    def _scan_outputs(self, reinit: bool) -> None:
+        with self.lock:
+            playing = self.session is not None
+        try:
+            if reinit and not playing:
+                rc.sd._terminate()
+                rc.sd._initialize()  # finds headphones connected since the last look
+            ids = rc.output_devices()
+        except Exception:
+            log.exception("Could not list the audio outputs")
+            ids = []
+        with self.lock:
+            before = self.output
+            self._output_ids = ids
+            self.outputs = list(dict.fromkeys(name for _, name in ids))
+            # The chosen output stays saved while it's away (unplugged headphones, say)
+            want = self.cfg.data.get("output", SYSTEM_DEFAULT)
+            self.output = want if want in self.outputs else SYSTEM_DEFAULT
+            moved = self.output != before
+        self.emitter.mark("outputs")
+        if moved:
+            self._load_sync_for_output()
+
+    def _output_index(self) -> Optional[int]:
+        if self.output == SYSTEM_DEFAULT:
+            self._scan_outputs(reinit=True)  # the default may now be other headphones
             return rc.default_output_device()
-        for i, n in self.outputs:
-            if n == name:
+        for i, name in self._output_ids:
+            if name == self.output:
                 return i
         return rc.default_output_device()
 
-    def _on_output_selected(self):
-        self.cfg["output"] = self.out_var.get()
-        save_config(self.cfg)
-        self._load_sync_for_output()
-        if self.session and self.session.running:
-            self.stop()
-            self.start()
+    def set_output(self, name: str) -> None:
+        with self.lock:
+            if name != SYSTEM_DEFAULT and name not in self.outputs:
+                return
+            self.output = name
+            self.cfg.data["output"] = name
+            restart = self.listen["state"] in LISTENING
+            ip = self.selected
+        self.cfg.save_soon(0.1)
+        self.emitter.mark("outputs")
 
-    # -------------------------------------------------------- listening --
-
-    def toggle(self):
-        if self.session and self.session.running:
-            self.stop()
-        else:
-            self.start()
-
-    def start(self):
-        dev = self._selected_device()
-        if not dev:
-            messagebox.showinfo(APP_NAME, "No Roku selected yet. Click ⟳ to search, or + IP to add one.")
-            return
-        self._remember_devices()
-        try:
-            device = self._output_index()
-            self._load_sync_for_output()  # "System default" may now be different headphones
-            self.session = rc.ListeningSession(
-                dev.ip, device=device,
-                on_status=lambda t: self.events.put(("session", t)),
-                volume=self.vol_var.get() / 100.0,
-                sync_ms=self.sync_ms)
-            self.session.start()
-        except Exception as e:
-            self.session = None
-            self.set_status(f"Couldn't start: {e}", BAD)
-            return
-        self.listen_btn.configure(text="■  Stop listening")
-        self.root.after(1000, self._tick)
-
-    def stop(self):
-        if self.session:
-            self.session.stop()
-        self.session = None
-        self.listen_btn.configure(text="🎧  Start listening")
-        self.set_status("Not listening", FG)
-        self.stats_var.set("")
-
-    def _tick(self):
-        s = self.session
-        if not s or not s.running:
-            return
-        if s.packets and s.sink:
-            self.stats_var.set(f"{s.local_ip} · buffer {s.sink.buffered_ms()} ms · "
-                               f"lost {s.lost} · glitches {s.sink.underruns}")
-        self.root.after(1000, self._tick)
-
-    def _on_volume(self, save: bool = True):
-        v = self.vol_var.get()
-        self.vol_lbl.configure(text=f"{int(v)}%")
-        if self.session:
-            self.session.set_volume(v / 100.0)
-        if save:
-            self.cfg["volume"] = int(v)
-            save_config(self.cfg)
-
-    # --------------------------------------------------------- lip sync --
-
-    def _set_sync(self, ms, save: bool = True, from_slider: bool = False):
-        ms = int(max(SYNC_MIN, min(SYNC_MAX, ms)))
-        self.sync_ms = ms
-        if not from_slider:
-            self.sync_var.set(ms)
-        self._show_sync()
-        if self.session:
-            self.session.set_sync(ms)
-        if save:
-            # Debounced: slider drags would otherwise rewrite the config constantly
-            if self._sync_save_job:
-                self.root.after_cancel(self._sync_save_job)
-            self._sync_save_job = self.root.after(500, self._save_sync)
-
-    def _save_sync(self):
-        self._sync_save_job = None
-        if self._sync_owner is None:
-            return
-        self.cfg.setdefault("sync_by_output", {})[self._sync_owner] = self.sync_ms
-        save_config(self.cfg)
-
-    def _flush_sync_save(self):
-        if self._sync_save_job:
-            self.root.after_cancel(self._sync_save_job)
-            self._save_sync()
-
-    def _on_sync_slider(self):
-        ms = int(round(self.sync_var.get() / SYNC_STEP) * SYNC_STEP)
-        if ms != self.sync_ms:
-            self._set_sync(ms, from_slider=True)
-
-    def nudge_sync(self, delta: int):
-        self._set_sync(self.sync_ms + delta)
-
-    def _sync_trough_press(self, event):
-        """Clicking beside the handle moves 10 ms toward the click, repeating while held."""
-        part = str(self.sync_scale.identify(event.x, event.y))
-        if "slider" in part or not ("trough" in part or "track" in part):
-            return None  # dragging the handle works as usual
-        goal = float(self.sync_scale.get(event.x, event.y))
-        step = SYNC_STEP if goal > self.sync_ms else -SYNC_STEP
-
-        def repeat(delay):
-            if abs(goal - self.sync_ms) >= SYNC_STEP / 2:
-                self.nudge_sync(step)
-                self._trough_job = self.root.after(delay, repeat, 50)
-        repeat(400)
-        return "break"
-
-    def _sync_trough_release(self, _event):
-        if self._trough_job:
-            self.root.after_cancel(self._trough_job)
-            self._trough_job = None
-
-    def _on_sync_typed(self, event=None):
-        text = self.sync_text.get().strip().lower().replace("ms", "").replace("−", "-").strip()
-        try:
-            ms = int(round(float(text)))
-        except ValueError:
-            self._show_sync()  # not a number: put the current value back
-        else:
-            if ms != self.sync_ms:
-                self._set_sync(ms)
-            else:
-                self._show_sync()
-        if event is not None and event.keysym in ("Return", "KP_Enter"):
-            self.root.focus_set()
-        return "break" if event is not None and event.keysym in ("Return", "KP_Enter") else None
-
-    def _show_sync(self):
-        ms = self.sync_ms
-        self.sync_text.set(f"{ms:+d}" if ms else "0")
-        if ms < 0:
-            text = f"Audio {-ms} ms earlier (TV picture held back)"
-        elif ms > 0:
-            text = f"Audio {ms} ms later"
-        else:
-            text = "No adjustment"
-        self.sync_desc.configure(text=text)
+        def switch():
+            self._load_sync_for_output()
+            if restart and ip:
+                self._stop_session()
+                self._set_listen("connecting", "Switching to the new output…")
+                self._start_listening(ip)
+        self._audio(switch)
 
     def _sync_key(self) -> str:
         """Lip sync is remembered per output (headphones and speakers differ)."""
-        name = self.out_var.get()
-        if name == "System default":
+        name = self.output
+        if name == SYSTEM_DEFAULT:
             try:
                 idx = rc.default_output_device()
                 if idx is not None:
@@ -580,77 +748,246 @@ class App:
                 pass
         return name
 
-    def _load_sync_for_output(self):
-        self._flush_sync_save()  # a recent change still belongs to the previous output
-        table = self.cfg.setdefault("sync_by_output", {})
+    def _load_sync_for_output(self) -> None:
         key = self._sync_key()
-        if "audio_delay_ms" in self.cfg:  # settings from the older "audio delay" slider
-            table.setdefault(key, int(self.cfg.pop("audio_delay_ms")))
-            save_config(self.cfg)
-        self._sync_owner = key
-        self._set_sync(table.get(key, 0), save=False)
+        with self.lock:
+            c = self.cfg.data
+            table = c.setdefault("sync_by_output", {})
+            if "audio_delay_ms" in c:  # settings from the older "audio delay" slider
+                table.setdefault(key, int(c.pop("audio_delay_ms")))
+                self.cfg.save_soon()
+            self._sync_owner = key
+            self.sync = int(table.get(key, 0))
+            s = self.session
+        if s:
+            s.set_sync(self.sync)
+        self.emitter.mark("sync")
 
-    # ------------------------------------------------------------ remote --
-
-    def press(self, key: str):
-        dev = self._selected_device()
-        if not dev:
+    def set_sync(self, ms) -> None:
+        try:  # any whole number of ms, as v1.0 allowed when typed
+            ms = int(max(SYNC_MIN, min(SYNC_MAX, round(float(ms)))))
+        except (TypeError, ValueError, OverflowError):
             return
+        with self.lock:
+            self.sync = ms
+            if self._sync_owner is not None:
+                self.cfg.data.setdefault("sync_by_output", {})[self._sync_owner] = ms
+            s = self.session
+        if s:
+            s.set_sync(ms)
+        self.cfg.save_soon()
 
-        def work():
-            try:
-                rc.keypress(dev.ip, key)
-            except Exception:
-                self.events.put(("status", ("Remote command didn't reach the Roku", BAD)))
-        threading.Thread(target=work, daemon=True).start()
 
-    # ------------------------------------------------------------- misc --
+class Api:
+    """What the page can call, as window.pywebview.api.<name>(...): each call returns a
+    Promise, and runs on a thread of its own. (Only the methods are visible to the page.)"""
 
-    def set_status(self, text: str, color: str = FG):
-        self.status_var.set(text)
-        self.status_lbl.configure(foreground=color)
+    def __init__(self, app: Hushwave):
+        self._app = app
 
-    def _pump(self):
-        try:
-            while True:
-                kind, payload = self.events.get_nowait()
-                if kind == "discovered":
-                    self._merge_devices(payload)
-                    if not self.session:
-                        if self.devices:
-                            self.set_status("Not listening", FG)
-                        else:
-                            self.set_status("No Roku found. Same Wi-Fi? Try + IP.", BAD)
-                elif kind == "select":
-                    self._refresh_device_list(select_ip=payload)
-                    self._remember_devices()
-                elif kind == "status":
-                    self.set_status(*payload)
-                elif kind == "session":
-                    s = self.session
-                    if s and s.error:
-                        self.set_status(payload, BAD)
-                        self.session = None
-                        self.listen_btn.configure(text="🎧  Start listening")
-                        self.stats_var.set("")
-                    elif s:
-                        color = (GOOD if payload == "Listening"
-                                 else BAD if payload.startswith("No audio") else FG)
-                        self.set_status(payload, color)
-        except queue.Empty:
-            pass
-        self.root.after(100, self._pump)
+    def get_state(self):
+        return self._app.page_state()
 
-    def on_close(self):
-        self._flush_sync_save()
-        if self.session:
-            self.session.stop()
-        self.root.destroy()
+    def ready(self):
+        self._app.emitter.ready()
+
+    def rescan(self):
+        self._app.rescan()
+
+    def add_device(self, ip):
+        return self._app.add_device(ip)
+
+    def select_device(self, ip):
+        self._app.select_device(str(ip))
+
+    def forget_device(self, ip):
+        self._app.forget_device(str(ip))
+
+    def toggle_listening(self):
+        return self._app.toggle_listening()
+
+    def set_volume(self, value):
+        self._app.set_volume(value)
+
+    def refresh_outputs(self):
+        self._app.refresh_outputs()
+
+    def set_output(self, name):
+        self._app.set_output(str(name))
+
+    def set_sync(self, ms):
+        self._app.set_sync(ms)
+
+    def press(self, key):
+        self._app.remote("key", str(key))
+
+    def type_text(self, text, backspaces=0):
+        self._app.remote("text", str(text)[:200], max(0, min(200, int(backspaces))))
+
+    def launch(self, app_id):
+        self._app.remote("launch", str(app_id))
+
+    def power(self):
+        self._app.remote("power")
+
+    def set_view(self, name):
+        self._app.set_view(str(name))
+
+
+# ------------------------------------------------------------------ window --
+
+def run_window() -> None:
+    import webview
+
+    app = Hushwave()
+    window = webview.create_window(
+        APP_NAME, url=str(HERE / "ui" / "index.html"), js_api=Api(app),
+        width=430, height=_fit_height(800), min_size=(360, 560), background_color=WINDOW_BG)
+    window.events.shown += lambda: _style_window(window)
+    app.start(window)
+    try:
+        webview.start(private_mode=True, debug=bool(os.environ.get("HUSHWAVE_DEBUG")))
+    finally:
+        app.shutdown()
+
+
+def _fit_height(height: int) -> int:
+    """The window's height, made shorter if the screen (less the taskbar or the Dock and
+    menu bar) is not that tall. Sizes are in the screen's scaled points, as the window's."""
+    try:
+        if IS_WIN:
+            import ctypes
+            from ctypes import wintypes
+            area = wintypes.RECT()
+            ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(area), 0)  # SPI_GETWORKAREA
+            # In pixels if this process already handles display scaling itself; 96 if not
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+            usable = (area.bottom - area.top) * 96 // max(dpi, 96)
+        elif IS_MAC:
+            import AppKit
+            usable = int(AppKit.NSScreen.mainScreen().visibleFrame().size.height)
+        else:
+            return height
+    except Exception:
+        log.exception("Could not measure the screen")
+        return height
+    return max(560, min(height, usable - 40))
+
+
+def _style_window(window) -> None:
+    try:
+        if IS_WIN:
+            hwnd = _find_own_window()
+            if hwnd:
+                _style_windows_title_bar(hwnd)
+                _set_window_icons(hwnd)
+        elif IS_MAC:
+            import AppKit
+            from PyObjCTools import AppHelper
+            dark = AppKit.NSAppearance.appearanceNamed_(AppKit.NSAppearanceNameDarkAqua)
+            AppHelper.callAfter(lambda: window.native.setAppearance_(dark))  # dark title bar
+    except Exception:
+        log.exception("Could not style the window")
+
+
+def _find_own_window() -> int:
+    """This app's main window, found without reaching into another thread's objects."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    pid, found = os.getpid(), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            title = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, title, 256)
+            if title.value == APP_NAME:
+                found.append(hwnd)
+                return False
+        return True
+    user32.EnumWindows(each, 0)
+    return found[0] if found else 0
+
+
+def _style_windows_title_bar(hwnd: int) -> None:
+    """A dark title bar in the page's own colour (the colour needs Windows 11)."""
+    import ctypes
+    dwm = ctypes.windll.dwmapi
+    for attribute, value in ((20, 1),             # DWMWA_USE_IMMERSIVE_DARK_MODE
+                             (35, 0x001C1616)):   # DWMWA_CAPTION_COLOR: #16161c as 0x00BBGGRR
+        v = ctypes.c_int(value)
+        dwm.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), attribute, ctypes.byref(v),
+                                  ctypes.sizeof(v))
+
+
+_ICON_HANDLES: list = []  # icons given to the window must stay loaded
+
+
+def _set_window_icons(hwnd: int) -> None:
+    """Windows otherwise gets a 32 px icon from the .exe, which looks blurry on the
+    taskbar of a high-DPI screen: load the right sizes from the .ico."""
+    import ctypes
+    ico = HERE / "assets" / "icon.ico"
+    if not ico.exists():
+        return
+    user32 = ctypes.windll.user32
+    user32.LoadImageW.restype = ctypes.c_void_p
+    user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint,
+                                  ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint,
+                                    ctypes.c_void_p, ctypes.c_void_p]
+    for which, metric in ((1, 11), (0, 49)):  # ICON_BIG/SM_CXICON, ICON_SMALL/SM_CXSMICON
+        px = user32.GetSystemMetrics(metric)
+        h = user32.LoadImageW(None, str(ico), 1, px, px, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+        if h:
+            _ICON_HANDLES.append(h)
+            user32.SendMessageW(hwnd, 0x80, which, h)  # WM_SETICON
+
+
+def _check_webview2() -> bool:
+    """The window needs Microsoft Edge WebView2 Runtime, which comes with Windows 11 and
+    almost every Windows 10 PC. Without it the web view library would use Internet
+    Explorer's engine, which can't show the page: say what's missing instead."""
+    try:
+        from webview.platforms import winforms
+        if winforms.renderer == "edgechromium":
+            return True
+        log.error("WebView2 Runtime not found (renderer %s)", winforms.renderer)
+    except Exception:
+        log.exception("Could not check for WebView2")
+        return True  # something else is wrong: let the window try, and report that
+    if _ask(f"{APP_NAME} needs Microsoft Edge WebView2 Runtime, a free part of Windows "
+            "that this PC doesn't have yet.\n\nOpen Microsoft's page to download it?"):
+        webbrowser.open(WEBVIEW2_URL)
+    return False
+
+
+def _ask(text: str) -> bool:
+    """A yes/no question in a system dialog, for when the window can't open."""
+    if IS_WIN:
+        import ctypes
+        return ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x4 | 0x30) == 6  # IDYES
+    return False
+
+
+def _show_error(text: str) -> None:
+    try:
+        if IS_WIN:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, text, APP_NAME, 0x10)  # MB_ICONERROR
+        elif IS_MAC:
+            subprocess.run(["osascript", "-e", "on run argv", "-e",
+                            "display alert (item 1 of argv) message (item 2 of argv) as critical",
+                            "-e", "end run", APP_NAME, text], timeout=600)
+    except Exception:
+        pass
 
 
 def main():
     try:
-        import logging
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
         _carry_over_old_settings()
         logging.basicConfig(
@@ -658,27 +995,33 @@ def main():
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     except Exception:
         pass
+    log.info("%s %s starting", APP_NAME, VERSION)
     if "--selftest" in sys.argv:  # muted 8 s session, results go to log.txt
-        import logging, time
         cfg = load_config()
         s = rc.ListeningSession(cfg.get("last_ip", ""), device=rc.default_output_device(),
-                                on_status=lambda t: logging.info("status: %s", t), volume=0.0)
+                                on_status=lambda t: log.info("status: %s", t), volume=0.0)
         s.start()
         time.sleep(8)
-        logging.info("selftest packets=%d lost=%d buffered=%dms underruns=%d",
-                     s.packets, s.lost, s.sink.buffered_ms() if s.sink else -1,
-                     s.sink.underruns if s.sink else -1)
+        log.info("selftest packets=%d lost=%d buffered=%dms underruns=%d",
+                 s.packets, s.lost, s.sink.buffered_ms() if s.sink else -1,
+                 s.sink.underruns if s.sink else -1)
         s.stop()
         return
+    if IS_WIN:
+        try:
+            import ctypes
+            # Its own taskbar button and icon, rather than Python's
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+        except Exception:
+            pass
+        if not _check_webview2():
+            return
     try:
-        import ctypes
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
-    except Exception:
-        pass
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+        run_window()
+    except Exception as e:
+        log.exception("The window failed")
+        _show_error(f"{APP_NAME} couldn't open its window: {e}\n\n"
+                    f"Details are in {CONFIG_PATH.parent / 'log.txt'}")
 
 
 if __name__ == "__main__":

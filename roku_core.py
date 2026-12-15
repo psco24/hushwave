@@ -124,25 +124,39 @@ class RokuDevice:
     name: str
     model: str = ""
     private_listening: Optional[bool] = None
+    room: str = ""         # the location chosen on the Roku, such as "Bedroom"
+    is_tv: bool = False    # a Roku TV, as opposed to a stick or box plugged into a TV
+    serial: str = ""       # stays the same when the router gives the Roku a new address
+    power_mode: str = ""   # "PowerOn" when the screen is on
 
-    def label(self) -> str:
-        extra = f" ({self.model})" if self.model else ""
-        return f"{self.name}{extra} - {self.ip}"
+
+def _ecp(ip: str, path: str, post: bool = False, timeout: float = 3.0) -> bytes:
+    """One request to the Roku's control interface (ECP)."""
+    req = urllib.request.Request(f"http://{ip}:{ECP_PORT}{path}",
+                                 data=b"" if post else None, method="POST" if post else "GET")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def _clean(text: Optional[str]) -> str:
+    """Names from the Roku can contain no-break spaces: plain ones wrap and search better."""
+    return " ".join((text or "").replace("\u00a0", " ").split())
 
 
 def query_device(ip: str, timeout: float = 3.0) -> RokuDevice:
-    with urllib.request.urlopen(f"http://{ip}:{ECP_PORT}/query/device-info", timeout=timeout) as r:
-        root = ET.fromstring(r.read())
+    root = ET.fromstring(_ecp(ip, "/query/device-info", timeout=timeout))
 
     def t(tag: str) -> str:
         el = root.find(tag)
-        return (el.text or "").strip() if el is not None else ""
+        return _clean(el.text) if el is not None else ""
 
     name = t("user-device-name") or t("friendly-device-name") or t("default-device-name") or ip
     model = t("friendly-model-name") or t("model-name")
     pl = t("supports-private-listening")
     return RokuDevice(ip=ip, name=name, model=model,
-                      private_listening=(pl == "true") if pl else None)
+                      private_listening=(pl == "true") if pl else None,
+                      room=t("user-device-location"), is_tv=t("is-tv") == "true",
+                      serial=t("serial-number") or t("device-id"), power_mode=t("power-mode"))
 
 
 def discover(timeout: float = 2.5) -> list[RokuDevice]:
@@ -184,9 +198,49 @@ def discover(timeout: float = 2.5) -> list[RokuDevice]:
 
 
 def keypress(ip: str, key: str) -> None:
-    req = urllib.request.Request(
-        f"http://{ip}:{ECP_PORT}/keypress/{urllib.parse.quote(key)}", data=b"", method="POST")
-    urllib.request.urlopen(req, timeout=3).close()
+    _ecp(ip, f"/keypress/{urllib.parse.quote(key, safe='')}", post=True)
+
+
+def type_text(ip: str, text: str, backspaces: int = 0) -> None:
+    """Type into the box that has focus on the TV, such as a search box."""
+    for _ in range(backspaces):
+        keypress(ip, "Backspace")
+    for ch in text:
+        keypress(ip, "Lit_" + ch)  # keypress() encodes the character for the URL
+
+
+@dataclass
+class RokuApp:
+    id: str
+    name: str
+    version: str = ""
+
+
+def query_apps(ip: str, timeout: float = 4.0) -> list[RokuApp]:
+    """The apps installed on the Roku, in the order of its home screen."""
+    root = ET.fromstring(_ecp(ip, "/query/apps", timeout=timeout))
+    return [RokuApp(id=a.get("id", ""), name=_clean(a.text), version=a.get("version", ""))
+            for a in root.findall("app") if a.get("id")]
+
+
+def query_active_app(ip: str, timeout: float = 3.0) -> Optional[RokuApp]:
+    """The app on screen, or None on the home screen."""
+    root = ET.fromstring(_ecp(ip, "/query/active-app", timeout=timeout))
+    app = root.find("app")
+    if app is None or not app.get("id"):  # the home screen is an <app> with no id
+        return None
+    return RokuApp(id=app.get("id", ""), name=_clean(app.text), version=app.get("version", ""))
+
+
+def query_icon(ip: str, app_id: str, timeout: float = 4.0) -> tuple[bytes, str]:
+    """An app's icon: the image's bytes and their type, such as image/png."""
+    url = f"http://{ip}:{ECP_PORT}/query/icon/{urllib.parse.quote(app_id, safe='')}"
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read(), r.headers.get_content_type()
+
+
+def launch(ip: str, app_id: str) -> None:
+    _ecp(ip, f"/launch/{urllib.parse.quote(app_id, safe='')}", post=True, timeout=5.0)
 
 
 # --------------------------------------------------------------------------

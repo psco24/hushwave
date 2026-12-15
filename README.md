@@ -2,7 +2,7 @@
 
 **Listen to your Roku TV through your computer**, for Windows and macOS.
 
-Hushwave does what "private listening" does in the Roku phone app: the TV goes quiet and its sound plays on your laptop, through headphones, Bluetooth or the speakers. It's handy late at night, or when your phone is already busy with other Bluetooth devices. It also has a small remote for the TV.
+Hushwave does what "private listening" does in the Roku phone app: the TV goes quiet and its sound plays on your laptop, through headphones, Bluetooth or the speakers. It's handy late at night, or when your phone is already busy with other Bluetooth devices. It's also a remote for the TV, and opens the TV's apps.
 
 > Not affiliated with or endorsed by Roku, Inc. Roku is a trademark of Roku, Inc.
 > Hushwave is an independent, unofficial app that works *with* Roku TVs and players.
@@ -24,6 +24,7 @@ Get the latest version from the [Releases page](https://github.com/psco24/hushwa
 1. Windows may say **"Windows protected your PC"**, because the app isn't signed by a paid certificate. Click **More info**, then **Run anyway**.
 2. When Windows Firewall asks, **allow Hushwave** (tick both Private and Public). The TV's sound can't reach the app without this.
    If you clicked Cancel by mistake, open *Windows Security › Firewall & network protection › Allow an app through firewall* and allow Hushwave.
+3. Hushwave's window uses **Microsoft Edge WebView2**, which comes with Windows 11 and up-to-date Windows 10. If a PC doesn't have it, Hushwave offers to open Microsoft's download page; install the *Evergreen Bootstrapper*, then open Hushwave again.
 
 ### First run on a Mac
 
@@ -34,28 +35,36 @@ Get the latest version from the [Releases page](https://github.com/psco24/hushwa
 ## Using it
 
 1. Your computer and the TV must be on **the same Wi-Fi network**.
-2. Pick your TV from the list. It's found automatically; if it isn't, click **+ IP** and type the address shown on the TV under *Settings › Network › About*.
-3. Click **Start listening**. The TV's speakers go quiet and the sound plays on your computer.
+2. Hushwave finds your Roku by itself. To choose another one, click the Roku's name at the top. If yours isn't listed, click **Add by IP address** and type the address shown on the TV under *Settings › Network › About*.
+3. Click the **headphones**. The TV's speakers go quiet and the sound plays on your computer. **Play through** chooses the headphones or speakers.
+
+Three screens, picked at the bottom of the window (or with Ctrl + 1, 2, 3; ⌘ on a Mac):
+
+- **Listen**: private listening, its volume, where it plays, and lip sync.
+- **Remote**: the Roku remote, and **Type on the TV** for filling in a search box on the TV. On a Roku TV, the volume buttons and the power button at the top work the TV itself.
+- **Apps**: the apps on your Roku. Click one to open it on the TV. The card at the top shows what's on the TV now.
 
 **Lip sync.** If voices don't match lips, move the **Lip sync** slider until they do:
 
 - Move **left** (audio earlier) if the sound is late.
 - Move **right** (audio later) if the sound is early.
 - The **− / +** buttons and the **[ ]** keys move it 10 ms at a time; **Shift + [ ]** moves 50 ms.
-- You can also type an exact number.
+- Click the number to type an exact value.
 - Double-click the slider to reset it.
 
 The setting is remembered separately for each pair of headphones or speakers.
 
-**Remote.** Use the on-screen buttons, or the keyboard:
+**Keyboard.** The remote also works from the keyboard:
 - Arrow keys move.
 - Enter = OK.
 - Backspace (delete on a Mac) = Back.
 - Space = Play/Pause.
 
+**Remote or apps don't respond?** On the Roku, open *Settings › System › Advanced system settings › Control by mobile apps* and choose **Default** (**Enabled** on older Roku software). *Limited* blocks the remote buttons, and *Disabled* blocks Hushwave completely.
+
 ## Run from source
 
-Needs Python 3.10 or newer.
+Needs Python 3.11 or newer.
 
 ```
 python -m pip install -r requirements.txt
@@ -84,6 +93,8 @@ The app speaks the same network protocol as the Roku phone app's private listeni
 2. It asks the TV to send its sound as an Opus RTP stream to this computer.
 3. It plays the stream with a small, self-correcting buffer.
 4. It asks the TV to hold its picture back slightly so the sound has time to arrive.
+
+The remote and the apps use the Roku's published External Control Protocol (ECP). The window is a small web page (`ui/`) that [pywebview](https://pywebview.flowrl.com/) shows in the system's own web view.
 
 The protocol details come from the open-source RPListening project, originally by wseemann (a copy remains at [runz0rd/RPListening](https://github.com/runz0rd/RPListening)).
 

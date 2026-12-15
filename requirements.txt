@@ -6,3 +6,19 @@ sounddevice==0.5.6
 cffi==2.1.1
 numpy==2.2.6
 av==17.1.0
+# The window: pywebview shows the interface in ui/ in the system's own web view
+# (Microsoft Edge WebView2 on Windows, WebKit on a Mac)
+pywebview==6.2.1
+bottle==0.13.5
+proxy_tools==0.1.0
+typing_extensions==4.16.0
+pythonnet==3.2.1; sys_platform == "win32"
+clr_loader==0.3.1; sys_platform == "win32"
+# On a Mac these only come as "universal2" (both processors), which the Apple Silicon
+# build on an Intel Mac needs
+pyobjc-core==13.1; sys_platform == "darwin"
+pyobjc-framework-Cocoa==13.1; sys_platform == "darwin"
+pyobjc-framework-Quartz==13.1; sys_platform == "darwin"
+pyobjc-framework-WebKit==13.1; sys_platform == "darwin"
+pyobjc-framework-Security==13.1; sys_platform == "darwin"
+pyobjc-framework-UniformTypeIdentifiers==13.1; sys_platform == "darwin"
