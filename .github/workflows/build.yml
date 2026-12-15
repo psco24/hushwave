@@ -26,12 +26,14 @@ jobs:
           # GitHub's Apple Silicon Macs often never start a job (it is cancelled after 15
           # minutes: github.com/actions/runner-images/issues/15291), so an Intel Mac
           # builds the Apple Silicon version as well: see "Get Python for both kinds of
-          # Mac" below. macos-15-intel machines were also refused on 2026-12-15, so both
-          # Mac jobs use the newer macos-26-intel ones.
-          - os: macos-26-intel
+          # Mac" below. Which kind of Intel Mac this repository gets changes too: on
+          # 2026-12-15 macos-15-intel was refused in the afternoon and macos-26-intel in
+          # the evening. If the Mac jobs are cancelled after 15 minutes without starting,
+          # switch both to the other kind.
+          - os: macos-15-intel
             label: macOS-AppleSilicon
             target_arch: arm64
-          - os: macos-26-intel      # Intel Macs
+          - os: macos-15-intel      # Intel Macs
             label: macOS-Intel
     runs-on: ${{ matrix.os }}
     steps:
