@@ -66,6 +66,10 @@ def main():
         "--paths", HERE,
         "--add-data", f"{HERE / 'assets'}{sep}assets",
         "--collect-binaries", "sounddevice", "--collect-data", "sounddevice",
+        # Pillow only draws the icon (make_icon.py) and the app never uses it, but some
+        # builds pull it in anyway. When an Intel Mac builds the Apple Silicon version,
+        # Pillow's Intel-only files then stop the build, so always leave it out.
+        "--exclude-module", "PIL",
     ]
 
     if sys.platform == "win32":
