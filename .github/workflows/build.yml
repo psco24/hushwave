@@ -63,6 +63,7 @@ jobs:
         if: ${{ matrix.target_arch }}
         shell: bash
         run: |
+          exec > >(tee -a "$RUNNER_TEMP/packages.log") 2>&1
           python -c "import platform, sys; print(sys.version, platform.machine())"
           lipo -archs "$(python -c 'import sys; print(sys.executable)')"
           python -m pip install delocate==0.13.0
@@ -77,6 +78,16 @@ jobs:
               "$RUNNER_TEMP"/macosx_14_0_x86_64/"$pkg"-*.whl -w "$RUNNER_TEMP/universal2"
           done
           ls -l "$RUNNER_TEMP/universal2"
+          # Files that exist in only one of the two downloads stay single-processor.
+          for whl in "$RUNNER_TEMP"/universal2/*.whl; do
+            d=$(mktemp -d) && unzip -q "$whl" -d "$d"
+            find "$d" -type f \( -name '*.so' -o -name '*.dylib' \) | while read -r f; do
+              a=$(lipo -archs "$f" 2>&1 || true)
+              if [[ " $a " != *" x86_64 "* || " $a " != *" arm64 "* ]]; then
+                echo "::warning title=Not combined in $(basename "$whl")::${f#"$d"/} has only: $a"
+              fi
+            done
+          done
           python -m pip install "$RUNNER_TEMP"/universal2/*.whl
 
       - name: Install build tools
@@ -86,9 +97,10 @@ jobs:
         run: python -c "import roku_core as r; print(r.output_devices.__doc__); import av; av.CodecContext.create('opus', 'r')"
 
       - name: Build
+        shell: bash
         env:
           MAC_TARGET_ARCH: ${{ matrix.target_arch }}
-        run: python build.py
+        run: python build.py 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Collect the result
         shell: bash
@@ -106,6 +118,18 @@ jobs:
           name: ${{ matrix.label }}
           path: out/*
           retention-days: 14
+
+      # Reading a job's log needs a GitHub sign-in, but annotations can be read by anyone
+      # (and through the API): put the end of the failing step's output into one.
+      - name: Report why it failed
+        if: failure()
+        shell: bash
+        run: |
+          for f in "$RUNNER_TEMP"/*.log; do
+            [ -f "$f" ] || continue
+            msg=$(tail -n 60 "$f" | tr -d '\r' | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+            echo "::error title=End of $(basename "$f")::$msg"
+          done
 
   release:
     # Goes ahead with whichever versions built: GitHub sometimes has no free Apple
