@@ -8,13 +8,18 @@
    Calls:  get_state() ready() rescan() add_device(ip) select_device(ip) forget_device(ip)
            toggle_listening() set_volume(v) refresh_outputs() set_output(name) set_sync(ms)
            press(key) type_text(text, backspaces) launch(app_id) power() set_view(name)
+           live_tv() channel(up) guide() tune(number)
    Events: devices {devices, selected, searching}   listen {state, status, stats}
-           apps {apps, active, active_name}   icons {icons}   active {active, active_name}
+           apps {apps, active, active_name, channel}   icons {icons}
+           active {active, active_name, channel}   channels {channels}
            outputs {outputs, output}   sync {sync}   toast {text, bad}
 
    A Roku's "online" is true, false (not answering) or null (not checked yet). An app's
    "icon" is null while it loads, "" if there is none, or an image address. Listening
-   "state" is off, connecting, on, warn (on, but no sound arriving) or error. */
+   "state" is off, connecting, on, warn (on, but no sound arriving) or error.
+   On a Roku TV with an aerial tuner ("live_tv"), "channels" lists its Live TV channels as
+   {number, name}, and "channel" is the one on screen, {number, name, programme}, or null
+   when the TV isn't showing Live TV. */
 "use strict";
 
 const $ = (sel, el = document) => el.querySelector(sel);
@@ -35,6 +40,7 @@ let S = {
   listen: { state: "off", status: "Not listening", stats: "" },
   volume: 80, outputs: [], output: "System default", sync: 0,
   apps: [], active: null, active_name: "", view: "listen", version: "", platform: "",
+  channels: [], channel: null,
 };
 
 /* ------------------------------------------------------------- events -- */
@@ -46,7 +52,7 @@ window.hushwave = {
     switch (kind) {
       case "devices":
         Object.assign(S, data);
-        renderDevices(); renderHeader(); renderListen(); renderActive();
+        renderDevices(); renderHeader(); renderListen(); renderActive(); renderLive();
         if (!S.apps.length) renderApps();
         // Nothing found on the first search: open the picker, which can add one by address
         if (!S.searching && !S.devices.length && !pickerOffered) {
@@ -55,9 +61,10 @@ window.hushwave = {
         }
         break;
       case "listen": S.listen = data; renderListen(); renderHeader(); break;
-      case "apps": Object.assign(S, data); renderApps(); renderHeader(); break;
+      case "apps": Object.assign(S, data); renderApps(); renderHeader(); renderLive(); break;
       case "icons": updateIcons(data.icons); break;
-      case "active": Object.assign(S, data); renderActive(); renderHeader(); break;
+      case "active": Object.assign(S, data); renderActive(); renderHeader(); renderLive(); break;
+      case "channels": S.channels = data.channels; renderNum(); break;
       case "outputs": Object.assign(S, data); renderOutputs(); break;
       case "sync": S.sync = data.sync; renderSync(); break;
       case "toast": toast(data.text, data.bad); break;
@@ -86,9 +93,16 @@ function selectedDevice() {
   return S.devices.find(d => d.ip === S.selected) || null;
 }
 
+function activeApp() {
+  // Live TV is on screen under an id of its own (595596), not its id in the app list
+  if (!S.active) return null;
+  return S.apps.find(a => a.id === S.active) ||
+         (S.active_name && S.apps.find(a => a.name === S.active_name)) || null;
+}
+
 function activeAppName() {
   if (!S.active) return null;
-  const app = S.apps.find(a => a.id === S.active);
+  const app = activeApp();
   return app ? app.name : S.active_name || null;
 }
 
@@ -101,6 +115,8 @@ function renderHeader() {
   const dot = $("#chipDot");
   dot.className = "dot";
   document.body.classList.toggle("is-tv", !!(dev && dev.is_tv));
+  document.body.classList.toggle("live-tv", !!(dev && dev.live_tv));
+  renderKeysNote();
   if (!dev) {
     $("#deviceName").textContent = S.searching ? "Looking for your Roku…" : "Choose your Roku";
     $("#deviceSub").textContent = S.searching ? "Searching your network" :
@@ -211,11 +227,15 @@ function remote(call) {
   remoteChain = remoteChain.then(call).catch(() => {});
 }
 
-function flash(key) {
-  for (const b of $$(`#view-remote [data-key="${key}"]`)) {
+function flashAll(selector) {
+  for (const b of $$(selector)) {
     b.classList.add("flash");
     setTimeout(() => b.classList.remove("flash"), 160);
   }
+}
+
+function flash(key) {
+  flashAll(`#view-remote [data-key="${key}"]`);
 }
 
 function press(key) {
@@ -231,6 +251,107 @@ function onTyped() {
   const backspaces = typed.length - same, text = now.slice(same);
   typed = now;
   if (backspaces || text) remote(() => api.type_text(text, backspaces));
+}
+
+function renderKeysNote() {
+  const mac = S.platform === "mac";
+  let text = `Keys: arrows · Enter = OK · ${mac ? "delete" : "Backspace"} = Back · Space = Play/Pause`;
+  if (liveTv()) text += ` · 0–9 = channel number · ${mac ? "fn ↑ / fn ↓" : "Page Up / Down"} = change channel`;
+  $("#keysNote").textContent = text;
+}
+
+/* ------------------------------------------------------------ Live TV -- */
+
+const NUM_MAX = 4; // digits in a channel number
+let numTyped = "";
+
+function liveTv() {
+  const dev = selectedDevice();
+  return !!(dev && dev.live_tv);
+}
+
+// Channel up/down, the TV button and the guide. Each one switches the TV to Live TV
+// first if it's showing something else (Python does that).
+function liveCmd(what) {
+  flashAll(`[data-live="${what}"]`);
+  if (what === "ChannelUp" || what === "ChannelDown") remote(() => api.channel(what === "ChannelUp"));
+  else if (what === "guide") remote(() => api.guide());
+  else if (what === "live") remote(() => api.live_tv());
+}
+
+function renderLive() {
+  const dev = selectedDevice();
+  const away = dev && dev.online === false;
+  const c = away ? null : S.channel;
+  const num = $("#liveNum");
+  num.classList.toggle("off", !c);
+  if (c) {
+    num.textContent = c.number;
+    $("#liveName").textContent = c.name || `Channel ${c.number}`;
+    $("#liveProg").textContent = c.programme || "";
+  } else {
+    num.innerHTML = '<svg class="i"><use href="#i-live"/></svg>';
+    $("#liveName").textContent = away ? `${dev.name} isn't answering` : "Not watching Live TV";
+    $("#liveProg").textContent = away ? "" : "These buttons switch the TV to it";
+  }
+}
+
+function channelName(number) {
+  const c = S.channels.find(x => x.number === number);
+  return c ? c.name || `Channel ${number}` : null;
+}
+
+function openNumSheet(open) {
+  const sheet = $("#numSheet");
+  if (open && !sheet.classList.contains("open")) {
+    numTyped = "";
+    renderNum();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+  }
+  sheet.classList.toggle("open", open);
+  $("#numBackdrop").classList.toggle("open", open);
+}
+
+function renderNum() {
+  $("#numDigits").textContent = numTyped;
+  $("#numGo").disabled = !numTyped;
+  const match = $("#numMatch");
+  match.className = "num-match";
+  const name = numTyped ? channelName(numTyped) : null;
+  if (!numTyped) {
+    match.textContent = "Type a channel number";
+  } else if (name) {
+    match.textContent = name;
+    match.classList.add("found");
+  } else if (!S.channels.length) {
+    match.textContent = ""; // no channel list (yet): the TV will know
+  } else if (numTyped.length < NUM_MAX && S.channels.some(x => x.number.startsWith(numTyped))) {
+    match.textContent = `No channel ${numTyped} · keep typing`;
+  } else {
+    match.textContent = `No channel ${numTyped} on this TV`;
+    match.classList.add("none");
+  }
+}
+
+function typeDigit(d) {
+  flashAll(`.keypad [data-digit="${d}"]`);
+  if (numTyped.length >= NUM_MAX) return;
+  numTyped += d;
+  renderNum();
+}
+
+function deleteDigit() {
+  flashAll("#numDel");
+  numTyped = numTyped.slice(0, -1);
+  renderNum();
+}
+
+function goToChannel() {
+  if (!numTyped) return;
+  const number = numTyped, name = channelName(number);
+  openNumSheet(false);
+  toast(name ? `Going to ${number} ${name}` : `Going to channel ${number}`);
+  remote(() => api.tune(number));
 }
 
 /* --------------------------------------------------------------- apps -- */
@@ -259,9 +380,10 @@ function renderApps() {
   const q = $("#appSearch").value.trim().toLowerCase();
   const list = S.apps.filter(a => !q || a.name.toLowerCase().includes(q));
   grid.replaceChildren();
+  const current = activeApp();
   list.forEach((app, i) => {
     const b = document.createElement("button");
-    b.className = "app-tile" + (app.id === S.active ? " current" : "");
+    b.className = "app-tile" + (app === current ? " current" : "");
     b.dataset.id = app.id;
     b.style.animationDelay = `${Math.min(i, 16) * 22}ms`;
     b.title = `Open ${app.name}`;
@@ -303,7 +425,7 @@ function updateIcons(icons) {
 
 function renderActive() {
   const dev = selectedDevice();
-  const app = S.apps.find(a => a.id === S.active);
+  const app = activeApp();
   const holder = $("#nowIcon");
   const symbol = id => {
     holder.classList.remove("loading");
@@ -313,13 +435,14 @@ function renderActive() {
     $("#nowName").textContent = !dev ? "No Roku chosen" : `${dev.name} isn't answering`;
     symbol("i-tv");
   } else if (S.active) {
-    $("#nowName").textContent = activeAppName() || "An app";
+    const name = activeAppName() || (S.channel ? "Live TV" : "An app");
+    $("#nowName").textContent = S.channel ? `${name} · ${S.channel.number} ${S.channel.name}` : name;
     if (app) iconInto(holder, app); else symbol("i-tv");
   } else {
     $("#nowName").textContent = "Home screen";
     symbol("i-home");
   }
-  $$(".app-tile").forEach(t => t.classList.toggle("current", t.dataset.id === S.active));
+  $$(".app-tile").forEach(t => t.classList.toggle("current", !!app && t.dataset.id === app.id));
 }
 
 /* --------------------------------------------------------- Roku picker -- */
@@ -335,8 +458,10 @@ function chooseDevice(d) {
     S.selected = d.ip;
     S.apps = [];
     S.active = null;
+    S.channels = [];
+    S.channel = null;
     api.select_device(d.ip);
-    renderDevices(); renderHeader(); renderApps(); renderListen();
+    renderDevices(); renderHeader(); renderApps(); renderListen(); renderLive();
   }
   setTimeout(() => openSheet(false), 260);
 }
@@ -498,11 +623,41 @@ function wire() {
   });
   $("#appSearch").addEventListener("input", renderApps);
 
+  $$("[data-live]").forEach(b => b.addEventListener("click", () => liveCmd(b.dataset.live)));
+  $("#numBtn").onclick = () => openNumSheet(true);
+  $("#numClose").onclick = () => openNumSheet(false);
+  $("#numBackdrop").onclick = () => openNumSheet(false);
+  $$("[data-digit]").forEach(b => b.addEventListener("click", () => typeDigit(b.dataset.digit)));
+  $("#numDel").onclick = deleteDigit;
+  $("#numGo").onclick = goToChannel;
+
   document.addEventListener("keydown", e => {
-    if (e.key === "Escape") { openSheet(false); toggleOutputMenu(false); return; }
+    if (e.key === "Escape") { openSheet(false); openNumSheet(false); toggleOutputMenu(false); return; }
     const t = e.target;
     if (t instanceof HTMLInputElement && t.type !== "range") return; // typing in a box
     if ($("#deviceSheet").classList.contains("open")) return;
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if ($("#numSheet").classList.contains("open")) {
+      if (/^[0-9]$/.test(e.key) && plain) typeDigit(e.key);
+      else if (e.key === "Backspace") deleteDigit();
+      else if (e.key === "Enter") goToChannel();
+      else if (e.key !== " ") return; // (Space would press the button last clicked)
+      e.preventDefault();
+      return;
+    }
+    if (plain && liveTv()) {
+      if (/^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        openNumSheet(true);
+        typeDigit(e.key);
+        return;
+      }
+      if (e.key === "PageUp" || e.key === "PageDown") {
+        e.preventDefault();
+        liveCmd(e.key === "PageUp" ? "ChannelUp" : "ChannelDown");
+        return;
+      }
+    }
     const keys = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
                    Enter: "Select", Backspace: "Back", " ": "Play" };
     if (keys[e.key] && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -527,6 +682,8 @@ class PreviewBackend {
   constructor(data) {
     this.d = data;
     this.stats = null;
+    const live = data.apps.find(a => a.name === "Live TV");
+    this.liveId = live ? live.id : LIVE_ID;
   }
   emit(kind, data) { window.hushwave.emit(kind, data); }
   later(ms, fn) { setTimeout(fn, ms); }
@@ -535,14 +692,16 @@ class PreviewBackend {
     const d = this.d;
     this.later(800, () => this.emit("devices", { devices: d.devices, selected: d.selected, searching: false }));
     this.later(1100, () => this.emit("apps", {
-      apps: d.apps.map(a => ({ ...a, icon: null })), active: d.active, active_name: "" }));
+      apps: d.apps.map(a => ({ ...a, icon: null })), active: d.active, active_name: d.active_name || "",
+      channel: d.channel || null }));
     this.later(1700, () => this.emit("icons", {
       icons: Object.fromEntries(d.apps.map(a => [a.id, a.icon || ""])) }));
+    this.later(1300, () => this.emit("channels", { channels: d.channels || [] }));
     return {
       devices: [], selected: null, searching: true,
       listen: { state: "off", status: "Not listening", stats: "" },
       volume: d.volume, outputs: d.outputs, output: d.output, sync: d.sync,
-      apps: [], active: null, active_name: "", view: "listen",
+      apps: [], active: null, active_name: "", channels: [], channel: null, view: "listen",
       version: "Hushwave (preview)", platform: /Mac/.test(navigator.platform) ? "mac" : "windows",
     };
   }
@@ -593,20 +752,55 @@ class PreviewBackend {
   async set_sync(ms) {}
   async press(key) { toast(`Remote: ${KEY_NAMES[key] || key}`); }
   async type_text(text, backspaces) {}
-  async launch(id) { this.later(900, () => this.emit("active", { active: id, active_name: "" })); }
+  async launch(id) {
+    if (id === this.liveId) return this.live_tv();
+    if (S.channel) this.d.lastChannel = S.channel;
+    this.d.channel = null;
+    this.later(900, () => this.emit("active", { active: id, active_name: "", channel: null }));
+  }
   async power() { toast("TV power"); }
+  showChannel(c) {
+    const shows = SAMPLE_PROGRAMMES;
+    this.d.channel = { ...c, programme: shows[parseInt(c.number, 10) % shows.length] };
+    this.later(700, () => this.emit("active", { active: this.liveId, active_name: "Live TV",
+                                                channel: this.d.channel }));
+  }
+  async live_tv() {
+    const list = this.d.channels || [];
+    if (!S.channel && list.length) this.showChannel(this.d.lastChannel || list[0]);
+  }
+  async channel(up) {
+    const list = this.d.channels || [];
+    if (!S.channel) return this.live_tv();
+    const i = list.findIndex(c => c.number === S.channel.number);
+    this.showChannel(list[(i + (up ? 1 : list.length - 1)) % list.length]);
+  }
+  async guide() { await this.live_tv(); toast("Remote: Guide"); }
+  async tune(number) {
+    const c = (this.d.channels || []).find(x => x.number === number);
+    if (c) this.showChannel(c);
+  }
   async set_view(name) {}
 }
 
+const LIVE_ID = "1"; // Live TV in the sample apps
+const SAMPLE_PROGRAMMES = ["Evening News", "Quiz Night", "Wildlife Hour", "Kitchen Rescue",
+                           "The Late Film", "Weekend Football", "Garden Makeover"];
 const SAMPLE = {
   devices: [
     { ip: "192.168.0.10", name: "Living Room TV", room: "Living room", model: "Roku TV",
-      online: true, private_listening: true, is_tv: true },
+      online: true, private_listening: true, is_tv: true, live_tv: true },
   ],
   selected: "192.168.0.10",
   apps: ["Live TV", "Netflix", "YouTube", "Prime Video", "Disney Plus", "Spotify Music"]
     .map((name, i) => ({ id: String(i + 1), name, icon: "" })),
-  active: "2",
+  active: LIVE_ID,
+  channels: [["1", "One HD"], ["2", "Two HD"], ["3", "Three"], ["4", "Four"], ["5", "Five"],
+             ["6", "Six"], ["8", "City TV"], ["9", "Arts HD"], ["10", "Drama Plus"],
+             ["11", "Mix"], ["12", "Real Lives"], ["13", "Comedy Gold"], ["16", "Shopping"],
+             ["20", "History"], ["23", "Food"], ["26", "Travel"], ["101", "One HD"],
+             ["201", "Kids Club"], ["231", "News Now"]].map(([number, name]) => ({ number, name })),
+  channel: { number: "12", name: "Real Lives", programme: "Kitchen Rescue" },
   outputs: ["Speakers", "Headphones"], output: "Speakers", volume: 80, sync: 0,
 };
 
@@ -634,15 +828,15 @@ async function start() {
   api = PREVIEW ? await previewBackend() : await waitForPython();
   Object.assign(S, await api.get_state());
   $("#footnote").textContent = `${S.version || "Hushwave"} · Not affiliated with Roku, Inc.`;
-  $("#keysNote").textContent = `Keys: arrows · Enter = OK · ${S.platform === "mac" ? "delete" : "Backspace"}` +
-    " = Back · Space = Play/Pause";
-  renderHeader();
+  renderHeader(); // and the keys note
   renderListen();
   renderVolume();
   renderSync();
   renderOutputs();
   renderDevices();
   renderApps();
+  renderLive();
+  renderNum();
   showView(S.view, false);
   document.body.classList.add("ready");
   api.ready(); // changes from now on arrive as events

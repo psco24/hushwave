@@ -42,6 +42,7 @@ Three screens, picked at the bottom of the window (or with Ctrl + 1, 2, 3; ⌘ o
 
 - **Listen**: private listening, its volume, where it plays, and lip sync.
 - **Remote**: the Roku remote, and **Type on the TV** for filling in a search box on the TV. On a Roku TV, the volume buttons and the power button at the top work the TV itself.
+  On a Roku TV with an aerial, the **Live TV** card has channel up and down (**CH**), the **TV** button for Live TV, the **Guide**, and **Channel number**, which shows the channel's name as you type its number. Each one switches the TV to Live TV first, and turns it on if it's in standby. The card also shows the channel and programme on now.
 - **Apps**: the apps on your Roku. Click one to open it on the TV. The card at the top shows what's on the TV now.
 
 **Lip sync.** If voices don't match lips, move the **Lip sync** slider until they do:
@@ -59,6 +60,7 @@ The setting is remembered separately for each pair of headphones or speakers.
 - Enter = OK.
 - Backspace (delete on a Mac) = Back.
 - Space = Play/Pause.
+- On a Roku TV with an aerial: number keys go to a channel, and Page Up / Page Down (fn ↑ / fn ↓ on a Mac) change channel.
 
 **Remote or apps don't respond?** On the Roku, open *Settings › System › Advanced system settings › Control by mobile apps* and choose **Default** (**Enabled** on older Roku software). *Limited* blocks the remote buttons, and *Disabled* blocks Hushwave completely.
 

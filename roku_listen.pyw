@@ -204,6 +204,7 @@ class Hushwave:
                 self.devices.append({
                     "ip": str(d["ip"]), "name": d.get("name") or "Roku", "model": d.get("model", ""),
                     "room": d.get("room", ""), "is_tv": bool(d.get("is_tv", False)),
+                    "live_tv": bool(d.get("live_tv", False)),
                     "serial": d.get("serial", ""), "private_listening": d.get("private_listening"),
                     "online": None})
         self.selected: Optional[str] = c.get("last_ip") or None
@@ -228,7 +229,16 @@ class Hushwave:
         self._apps_for: Optional[str] = None
         self.active: Optional[str] = None
         self.active_name = ""
+        self._active_since = time.monotonic()
         self._icons: dict[tuple[str, str, str], str] = {}
+
+        # Live TV on the selected Roku: its channel list ({number, name}), and the channel
+        # on screen ({number, name, programme}), or None when it isn't showing Live TV.
+        self.channels: list[dict] = []
+        self._channels_for: Optional[str] = None
+        self._channels_tried: tuple[Optional[str], float] = (None, 0.0)
+        self.channel: Optional[dict] = None
+        self._live_apps: set[str] = set()  # ids of apps seen showing a Live TV channel
 
         self.view = c.get("view") if c.get("view") in VIEWS else "listen"
         self._audio_q: queue.Queue = queue.Queue()
@@ -254,7 +264,7 @@ class Hushwave:
     # -------------------------------------------------------------- page --
 
     def _public_device(self, d: dict) -> dict:
-        return {k: d.get(k) for k in ("ip", "name", "model", "room", "is_tv",
+        return {k: d.get(k) for k in ("ip", "name", "model", "room", "is_tv", "live_tv",
                                       "private_listening", "online")}
 
     def _snapshot(self, kind: str) -> dict:
@@ -266,11 +276,14 @@ class Hushwave:
                 return dict(self.listen)
             if kind == "apps":
                 return {"apps": [dict(a) for a in self.apps], "active": self.active,
-                        "active_name": self.active_name}
+                        "active_name": self.active_name, "channel": self.channel}
             if kind == "icons":
                 return {"icons": {a["id"]: a["icon"] for a in self.apps if a["icon"] is not None}}
             if kind == "active":
-                return {"active": self.active, "active_name": self.active_name}
+                return {"active": self.active, "active_name": self.active_name,
+                        "channel": self.channel}
+            if kind == "channels":
+                return {"channels": [dict(c) for c in self.channels]}
             if kind == "outputs":
                 return {"outputs": list(self.outputs), "output": self.output}
             if kind == "sync":
@@ -280,7 +293,7 @@ class Hushwave:
     def page_state(self) -> dict:
         self.emitter.reset()  # what is waiting to be sent is in this state too
         state: dict = {}
-        for kind in ("devices", "apps", "outputs", "sync"):
+        for kind in ("devices", "apps", "outputs", "sync", "channels"):
             state.update(self._snapshot(kind))
         with self.lock:
             state.update(listen=dict(self.listen), volume=self.volume, view=self.view,
@@ -332,6 +345,8 @@ class Hushwave:
                 d[key] = value
         if found.serial:  # its details came through, not just its address
             d["is_tv"] = found.is_tv
+            # Keep a Live TV found in its app list, should its details not mention it
+            d["live_tv"] = found.live_tv or bool(found.is_tv and d.get("live_tv"))
         if found.private_listening is not None:
             d["private_listening"] = found.private_listening
         d["online"] = True
@@ -390,7 +405,7 @@ class Hushwave:
                 self.selected = pick["ip"] if pick else None
             self._scanning = self.searching = False
         self._save_devices()
-        self.emitter.mark("devices", "apps")
+        self.emitter.mark("devices", "apps", "channels")
         self._poke.set()  # load the apps of the selected Roku
 
     def add_device(self, text: str) -> dict:
@@ -411,6 +426,11 @@ class Hushwave:
         self.emitter.mark("devices")
         return {"ok": True}
 
+    def _clear_screen_info(self) -> None:
+        """Forget the last Roku's apps and what was on its screen (caller holds the lock)."""
+        self.apps, self._apps_for, self.active, self.active_name = [], None, None, ""
+        self.channels, self._channels_for, self.channel = [], None, None
+
     def select_device(self, ip: str) -> None:
         with self.lock:
             if not self._device(ip) or ip == self.selected:
@@ -418,12 +438,12 @@ class Hushwave:
             was_listening = self.listen["state"] in LISTENING
             old = self.selected
             self.selected = ip
-            self.apps, self._apps_for, self.active, self.active_name = [], None, None, ""
+            self._clear_screen_info()
         if was_listening:
             self.stop_listening()
             self.toast(f"Stopped listening to {self._name(old)}")
         self._save_devices()
-        self.emitter.mark("devices", "apps")
+        self.emitter.mark("devices", "apps", "channels")
         self._poke.set()
 
     def forget_device(self, ip: str) -> None:
@@ -434,9 +454,9 @@ class Hushwave:
             self.devices.remove(d)
             if self.selected == ip:
                 self.selected = None
-                self.apps, self._apps_for, self.active, self.active_name = [], None, None, ""
+                self._clear_screen_info()
         self._save_devices()
-        self.emitter.mark("devices", "apps")
+        self.emitter.mark("devices", "apps", "channels")
 
     def _set_online(self, ip: str, online: bool) -> None:
         with self.lock:
@@ -469,13 +489,59 @@ class Hushwave:
                         changed = here and (new_id, app.name if app else "") != (self.active, self.active_name)
                         if changed:
                             self.active, self.active_name = new_id, app.name if app else ""
+                            self._active_since = time.monotonic()
                         need_apps = here and self._apps_for != ip
+                        live = here and bool((self._device(ip) or {}).get("live_tv"))
+                        tried_ip, tried_at = self._channels_tried
+                        need_channels = (live and self._channels_for != ip
+                                         and (tried_ip != ip or time.monotonic() - tried_at > 60))
                     if changed:
                         self.emitter.mark("active")
+                    if live:
+                        self._check_channel(ip, app)
                     if need_apps:
                         self._load_apps(ip)
+                    if need_channels:
+                        self._load_channels(ip)
             self._poke.wait(3.0)
             self._poke.clear()
+
+    def _check_channel(self, ip: str, app: Optional[rc.RokuApp]) -> None:
+        """Which Live TV channel is on screen. Asked for a while after the app on screen
+        changes (the tuner takes a few seconds to start), then all along while Live TV is
+        on, as the TV's own remote changes channel too."""
+        channel = None
+        if app is not None and (app.id in self._live_apps or app.id.startswith("tvinput")
+                                or app.name == "Live TV"
+                                or time.monotonic() - self._active_since < 20):
+            try:
+                found = rc.query_tv_active_channel(ip, timeout=2.5)
+            except Exception:
+                return  # keep what we had: the next look tries again
+            if found:
+                self._live_apps.add(app.id)
+                channel = {"number": found.number, "name": found.name,
+                           "programme": found.programme}
+        with self.lock:
+            if self.selected != ip or channel == self.channel:
+                return
+            self.channel = channel
+        self.emitter.mark("active")
+
+    def _load_channels(self, ip: str) -> None:
+        with self.lock:
+            self._channels_tried = (ip, time.monotonic())
+        try:
+            channels = rc.query_tv_channels(ip)
+        except Exception as e:
+            log.warning("Could not get the channel list from %s: %s", ip, e)
+            return
+        with self.lock:
+            if self.selected != ip:
+                return
+            self.channels = [{"number": c.number, "name": c.name} for c in channels]
+            self._channels_for = ip
+        self.emitter.mark("channels")
 
     def _poke_after(self, *delays: float) -> None:
         for delay in delays:
@@ -497,7 +563,15 @@ class Hushwave:
                           "icon": self._icons.get((owner, a.id, a.version))} for a in apps]
             self._apps_for = ip
             todo = [a for a in apps if (owner, a.id, a.version) not in self._icons]
+            d = self._device(ip)
+            newly_live = bool(d and not d.get("live_tv")
+                              and any(a.id == rc.LIVE_TV_APP for a in apps))
+            if newly_live:
+                d["live_tv"] = True
         self.emitter.mark("apps")
+        if newly_live:
+            self._save_devices()
+            self.emitter.mark("devices")
         if not todo:
             return
 
@@ -548,6 +622,19 @@ class Hushwave:
                 elif kind == "power":
                     mode = rc.query_device(ip, timeout=2.5).power_mode
                     rc.keypress(ip, "PowerOff" if mode == "PowerOn" else "PowerOn")
+                elif kind == "live":
+                    self._to_live_tv(ip)
+                elif kind == "channel":
+                    if not self._to_live_tv(ip):  # away from Live TV: going back is enough
+                        rc.keypress(ip, args[0])
+                elif kind == "guide":
+                    if self._to_live_tv(ip):
+                        time.sleep(1.0)  # let Live TV settle before the next key
+                    rc.keypress(ip, "Guide")
+                elif kind == "tune":
+                    if self._to_live_tv(ip):
+                        time.sleep(1.0)
+                    rc.enter_channel_number(ip, args[0])
             except urllib.error.HTTPError as e:
                 log.warning("Roku answered %s to %s %s", e.code, kind, args)
                 self.toast(REFUSED_HINT if e.code == 403 else "The Roku didn't accept that", bad=True)
@@ -560,10 +647,48 @@ class Hushwave:
                         break
                 self.toast(f"{self._name(ip)} isn't answering", bad=True)
             else:
-                if kind == "launch":
+                if kind in ("channel", "tune"):
+                    self._poke_after(1.0, 2.5, 5.0)  # see the channel change
+                elif kind in ("launch", "live", "guide"):
                     self._poke_after(1.5, 4.0)  # see the app open
                 elif kind == "key" and args[0] in ("Home", "Back", "Select"):
                     self._poke_after(1.5)
+
+    @staticmethod
+    def _wait_until(test: Callable[[], bool], seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                if test():
+                    return True
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    raise  # refused: waiting won't change that
+            except Exception:
+                pass  # not answering while it wakes up
+            time.sleep(0.5)
+        return False
+
+    def _wake(self, ip: str) -> None:
+        """Turn the TV on if it's in standby, where it ignores the Live TV key."""
+        mode = rc.query_device(ip, timeout=2.5).power_mode
+        if mode and mode != "PowerOn":
+            rc.keypress(ip, "PowerOn")
+            self._wait_until(lambda: rc.query_device(ip, timeout=2.5).power_mode == "PowerOn", 10)
+
+    def _to_live_tv(self, ip: str) -> bool:
+        """Get Live TV on screen and showing a channel, so the keys that follow reach it.
+        True if it wasn't on already."""
+        if rc.query_tv_active_channel(ip, timeout=2.5):
+            return False
+        self.toast("Opening Live TV…")
+        self._wake(ip)
+        showing = lambda: rc.query_tv_active_channel(ip, timeout=2.5) is not None
+        for seconds in (5, 7):  # press it again if the TV was still waking up
+            rc.keypress(ip, "InputTuner")
+            if self._wait_until(showing, seconds):
+                break
+        return True
 
     # --------------------------------------------------------- listening --
 
@@ -829,6 +954,20 @@ class Api:
 
     def power(self):
         self._app.remote("power")
+
+    def live_tv(self):
+        self._app.remote("live")
+
+    def channel(self, up):
+        self._app.remote("channel", "ChannelUp" if up else "ChannelDown")
+
+    def guide(self):
+        self._app.remote("guide")
+
+    def tune(self, number):
+        number = str(number).strip()
+        if 0 < len(number) <= 6 and all(c.isdigit() or c == "." for c in number):
+            self._app.remote("tune", number)
 
     def set_view(self, name):
         self._app.set_view(str(name))

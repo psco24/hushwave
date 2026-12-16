@@ -42,6 +42,9 @@
     <symbol id="i-sync" viewBox="0 0 24 24"><path d="M3.5 12h1.5M7.5 8.5v7M11 5.5v13M14.5 9v6M18 10.5v3M20.5 12h.01"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/></symbol>
     <symbol id="i-live" viewBox="0 0 24 24"><rect x="2.5" y="7.5" width="19" height="12.5" rx="2.5"/><path d="m8 3 4 4.5L16 3"/></symbol>
+    <symbol id="i-guide" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9.5h18M8.5 9.5v10M8.5 14.5H21"/></symbol>
+    <symbol id="i-dialpad" viewBox="0 0 24 24"><circle class="fill" cx="6.5" cy="4.5" r="1.7"/><circle class="fill" cx="12" cy="4.5" r="1.7"/><circle class="fill" cx="17.5" cy="4.5" r="1.7"/><circle class="fill" cx="6.5" cy="9.5" r="1.7"/><circle class="fill" cx="12" cy="9.5" r="1.7"/><circle class="fill" cx="17.5" cy="9.5" r="1.7"/><circle class="fill" cx="6.5" cy="14.5" r="1.7"/><circle class="fill" cx="12" cy="14.5" r="1.7"/><circle class="fill" cx="17.5" cy="14.5" r="1.7"/><circle class="fill" cx="12" cy="19.5" r="1.7"/></symbol>
+    <symbol id="i-backspace" viewBox="0 0 24 24"><path d="M9 5.5h10.5A1.5 1.5 0 0 1 21 7v10a1.5 1.5 0 0 1-1.5 1.5H9L3.5 12z"/><path d="m12 9.5 5 5M17 9.5l-5 5"/></symbol>
   </defs>
 </svg>
 
@@ -143,6 +146,28 @@
         </div>
       </div>
 
+      <div class="card glass live-card live-only" id="liveCard">
+        <div class="row-head">
+          <span class="label"><svg class="i"><use href="#i-live"/></svg>Live TV</span>
+        </div>
+        <div class="live-now" id="liveNow">
+          <span class="live-num" id="liveNum"></span>
+          <span class="live-text">
+            <span class="live-name" id="liveName">Not watching Live TV</span>
+            <span class="live-prog" id="liveProg"></span>
+          </span>
+        </div>
+        <div class="capsule chan">
+          <button data-live="ChannelDown" title="Channel down (Page Down)"><svg class="i"><use href="#i-chev-down"/></svg><span>CH</span></button>
+          <button data-live="live" title="Watch Live TV"><svg class="i"><use href="#i-live"/></svg></button>
+          <button data-live="ChannelUp" title="Channel up (Page Up)"><span>CH</span><svg class="i"><use href="#i-chev-up"/></svg></button>
+        </div>
+        <div class="live-actions">
+          <button class="btn-glass" data-live="guide" title="Programme guide"><svg class="i"><use href="#i-guide"/></svg>Guide</button>
+          <button class="btn-glass" id="numBtn" title="Go to a channel by its number (0–9)"><svg class="i"><use href="#i-dialpad"/></svg>Channel number</button>
+        </div>
+      </div>
+
       <div class="card glass">
         <div class="row-head">
           <span class="label"><svg class="i"><use href="#i-keyboard"/></svg>Type on the TV</span>
@@ -202,6 +227,28 @@
     <button class="btn-accent" type="submit">Add</button>
   </form>
   <div class="hint center">On the Roku: Settings › Network › About shows its IP address.</div>
+</div>
+
+<!-- Channel number -->
+<div class="sheet-backdrop" id="numBackdrop"></div>
+<div class="sheet glass num-sheet" id="numSheet" role="dialog" aria-label="Go to a channel">
+  <div class="grabber"></div>
+  <div class="sheet-head">
+    <h2>Go to channel</h2>
+    <button class="icon-btn" id="numClose" title="Close"><svg class="i"><use href="#i-close"/></svg></button>
+  </div>
+  <div class="num-display">
+    <div class="num-digits" id="numDigits"></div>
+    <div class="num-match" id="numMatch"></div>
+  </div>
+  <div class="keypad">
+    <button data-digit="1">1</button><button data-digit="2">2</button><button data-digit="3">3</button>
+    <button data-digit="4">4</button><button data-digit="5">5</button><button data-digit="6">6</button>
+    <button data-digit="7">7</button><button data-digit="8">8</button><button data-digit="9">9</button>
+    <button class="kp-del" id="numDel" title="Delete (Backspace)"><svg class="i"><use href="#i-backspace"/></svg></button>
+    <button data-digit="0">0</button>
+    <button class="kp-go" id="numGo" title="Go to this channel (Enter)">Go</button>
+  </div>
 </div>
 
 <div class="toast glass" id="toast" role="status"></div>

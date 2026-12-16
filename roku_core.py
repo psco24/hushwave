@@ -128,6 +128,7 @@ class RokuDevice:
     is_tv: bool = False    # a Roku TV, as opposed to a stick or box plugged into a TV
     serial: str = ""       # stays the same when the router gives the Roku a new address
     power_mode: str = ""   # "PowerOn" when the screen is on
+    live_tv: bool = False  # a Roku TV with an aerial tuner (Live TV)
 
 
 def _ecp(ip: str, path: str, post: bool = False, timeout: float = 3.0) -> bytes:
@@ -153,10 +154,12 @@ def query_device(ip: str, timeout: float = 3.0) -> RokuDevice:
     name = t("user-device-name") or t("friendly-device-name") or t("default-device-name") or ip
     model = t("friendly-model-name") or t("model-name")
     pl = t("supports-private-listening")
+    is_tv = t("is-tv") == "true"
     return RokuDevice(ip=ip, name=name, model=model,
                       private_listening=(pl == "true") if pl else None,
-                      room=t("user-device-location"), is_tv=t("is-tv") == "true",
-                      serial=t("serial-number") or t("device-id"), power_mode=t("power-mode"))
+                      room=t("user-device-location"), is_tv=is_tv,
+                      serial=t("serial-number") or t("device-id"), power_mode=t("power-mode"),
+                      live_tv=is_tv and (t("mobile-has-live-tv") == "true" or bool(t("tuner-type"))))
 
 
 def discover(timeout: float = 2.5) -> list[RokuDevice]:
@@ -227,7 +230,8 @@ def query_active_app(ip: str, timeout: float = 3.0) -> Optional[RokuApp]:
     """The app on screen, or None on the home screen."""
     root = ET.fromstring(_ecp(ip, "/query/active-app", timeout=timeout))
     app = root.find("app")
-    if app is None or not app.get("id"):  # the home screen is an <app> with no id
+    # The home screen is an <app> with no id, or since Roku OS 16 one of type "home"
+    if app is None or not app.get("id") or app.get("type") == "home":
         return None
     return RokuApp(id=app.get("id", ""), name=_clean(app.text), version=app.get("version", ""))
 
@@ -241,6 +245,56 @@ def query_icon(ip: str, app_id: str, timeout: float = 4.0) -> tuple[bytes, str]:
 
 def launch(ip: str, app_id: str) -> None:
     _ecp(ip, f"/launch/{urllib.parse.quote(app_id, safe='')}", post=True, timeout=5.0)
+
+
+# --------------------------------------------------------------------------
+# Live TV (Roku TVs with an aerial tuner)
+#
+# Tested on a UK Roku TV (Roku OS 16): ChannelUp/ChannelDown and InputTuner are in
+# Roku's ECP documentation. The digits typed as Lit_<digit> go to that channel, like
+# the remote's number keys; "launch/tvinput.dtv?ch=<number>" answered but did not
+# change the channel. "Guide", which is not in the documentation, opens the
+# programme guide (unknown key names are refused with HTTP 400). InputTuner does
+# nothing while the TV is in standby: turn it on first.
+# --------------------------------------------------------------------------
+
+LIVE_TV_APP = "tvinput.dtv"  # Live TV's entry in query/apps
+
+
+@dataclass
+class TvChannel:
+    number: str     # as the TV shows it: "1", "101", or "14.3" in the US
+    name: str
+    programme: str = ""  # what's on now (only from query_tv_active_channel)
+
+
+def query_tv_channels(ip: str, timeout: float = 6.0) -> list[TvChannel]:
+    """The TV's Live TV channel list, in its own order (hidden channels left out)."""
+    root = ET.fromstring(_ecp(ip, "/query/tv-channels", timeout=timeout))
+    channels = []
+    for c in root.findall("channel"):
+        number = _clean(c.findtext("number"))
+        if number and _clean(c.findtext("user-hidden")) != "true":
+            channels.append(TvChannel(number=number, name=_clean(c.findtext("name"))))
+    return channels
+
+
+def query_tv_active_channel(ip: str, timeout: float = 3.0) -> Optional[TvChannel]:
+    """The channel on screen, or None when the TV isn't showing Live TV."""
+    root = ET.fromstring(_ecp(ip, "/query/tv-active-channel", timeout=timeout))
+    c = root.find("channel")
+    number = _clean(c.findtext("number")) if c is not None else ""
+    if not number:
+        return None
+    return TvChannel(number=number, name=_clean(c.findtext("name")),
+                     programme=_clean(c.findtext("program-title")))
+
+
+def enter_channel_number(ip: str, number: str, gap: float = 0.4) -> None:
+    """Go to a Live TV channel by typing its number, as the remote's number keys do."""
+    for ch in number:
+        keypress(ip, "Lit_" + ch)
+        time.sleep(gap)
 
 
 # --------------------------------------------------------------------------

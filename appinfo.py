@@ -8,7 +8,7 @@ OLD_APP_IDS.)
 APP_NAME = "Hushwave"   # shown to people: window title, dialogs
 APP_ID = "Hushwave"     # used for file names: the .exe / .app, the settings folder
 BUNDLE_ID = "io.github.psco24.hushwave"  # macOS bundle identifier
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO_URL = "https://github.com/psco24/hushwave"
 
 # Earlier names whose settings folder should be picked up on first run.
